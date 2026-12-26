@@ -2,9 +2,12 @@ import asyncio
 import asyncio.log
 import asyncio.sslproto
 import glob
+import hashlib
 import json
 import logging
 import pathlib
+import tempfile
+import threading
 from datetime import UTC, datetime
 
 import aiofiles
@@ -14,6 +17,16 @@ import questionary
 from audible.exceptions import NotFoundError
 
 from .._dialog import selection_output
+from .._l1 import (
+    L1Device,
+    L1DeviceError,
+    fetch_manifest,
+    parse_cenc_mp4,
+    remux_clear,
+    request_spatial_license,
+)
+from .._l1.dash import download_media, media_size
+from .._l1.device import REMOTE_DIR
 from ..constants import (
     AAX_CONTENT_TYPES,
     AAXC_CONTENT_TYPES,
@@ -40,15 +53,18 @@ from ..exceptions import (
     VoucherNeedRefresh,
 )
 from ..models import Library
-from ..progress import advance_summary, docked_progress, grow_summary_total
+from ..progress import (
+    advance_summary,
+    docked_progress,
+    grow_summary_total,
+    take_progressbar,
+)
 from ..utils import Downloader, datetime_type
 
 
 logger = logging.getLogger("audible_cli.cmds.cmd_download")
 
-CLIENT_HEADERS = {
-    "User-Agent": "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0"
-}
+CLIENT_HEADERS = {"User-Agent": "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0"}
 
 QUEUE = None
 
@@ -65,6 +81,15 @@ class DownloadCounter:
         self._voucher_saved: int = 0
         self._aycl = 0
         self._aycl_voucher = 0
+        self._spatial = 0
+
+    @property
+    def spatial(self):
+        return self._spatial
+
+    def count_spatial(self):
+        self._spatial += 1
+        logger.debug("Currently downloaded spatial files: %s", self.spatial)
 
     @property
     def aax(self):
@@ -159,7 +184,8 @@ class DownloadCounter:
             "voucher": self.voucher,
             "voucher_saved": self.voucher_saved,
             "aycl": self.aycl,
-            "aycl_voucher": self.aycl_voucher
+            "aycl_voucher": self.aycl_voucher,
+            "spatial": self.spatial,
         }
 
     def has_downloads(self):
@@ -185,7 +211,7 @@ def enqueue(cmd, kwargs) -> None:
 
 
 async def download_cover(
-        client, output_dir, base_filename, item, res, overwrite_existing
+    client, output_dir, base_filename, item, res, overwrite_existing
 ):
     filename = f"{base_filename}_({res!s}).jpg"
     filepath = output_dir / filename
@@ -204,9 +230,7 @@ async def download_cover(
         counter.count_cover()
 
 
-async def download_pdf(
-        client, output_dir, base_filename, item, overwrite_existing
-):
+async def download_pdf(client, output_dir, base_filename, item, overwrite_existing):
     url = item.get_pdf_url()
     if url is None:
         logger.info("No PDF found for %s", item.full_title)
@@ -215,8 +239,11 @@ async def download_pdf(
     filename = base_filename + ".pdf"
     filepath = output_dir / filename
     dl = Downloader(
-        url, filepath, client, overwrite_existing,
-        ["application/octet-stream", "application/pdf"]
+        url,
+        filepath,
+        client,
+        overwrite_existing,
+        ["application/octet-stream", "application/pdf"],
     )
     downloaded = await dl.run(stream=False, pb=False)
 
@@ -225,7 +252,7 @@ async def download_pdf(
 
 
 async def download_chapters(
-        output_dir, base_filename, item, quality, overwrite_existing, chapter_type
+    output_dir, base_filename, item, quality, overwrite_existing, chapter_type
 ):
     if not output_dir.is_dir():
         raise DirectoryDoesNotExists(output_dir)
@@ -248,9 +275,7 @@ async def download_chapters(
     counter.count_chapter()
 
 
-async def download_annotations(
-        output_dir, base_filename, item, overwrite_existing
-):
+async def download_annotations(output_dir, base_filename, item, overwrite_existing):
     if not output_dir.is_dir():
         raise DirectoryDoesNotExists(output_dir)
 
@@ -287,8 +312,15 @@ async def _get_audioparts(item):
 
 
 async def _add_audioparts_to_queue(
-    client, output_dir, filename_mode, filename_length, item, quality, overwrite_existing,
-    aax_fallback, download_mode
+    client,
+    output_dir,
+    filename_mode,
+    filename_length,
+    item,
+    quality,
+    overwrite_existing,
+    aax_fallback,
+    download_mode,
 ):
     parts = await _get_audioparts(item)
 
@@ -316,13 +348,20 @@ async def _add_audioparts_to_queue(
             cover_sizes=None,
             quality=quality,
             overwrite_existing=overwrite_existing,
-            aax_fallback=aax_fallback
+            aax_fallback=aax_fallback,
         )
 
 
 async def download_aax(
-        client, output_dir, base_filename, item, quality, overwrite_existing,
-        aax_fallback, filename_mode, filename_length
+    client,
+    output_dir,
+    base_filename,
+    item,
+    quality,
+    overwrite_existing,
+    aax_fallback,
+    filename_mode,
+    filename_length,
 ):
     # url, codec = await item.get_aax_url(quality)
     try:
@@ -338,7 +377,7 @@ async def download_aax(
                 quality=quality,
                 overwrite_existing=overwrite_existing,
                 filename_mode=filename_mode,
-                filename_length=filename_length
+                filename_length=filename_length,
             )
         raise
 
@@ -346,9 +385,7 @@ async def download_aax(
     filepath = output_dir / filename
 
     dl = NewDownloader(
-        source=url,
-        client=client,
-        expected_types=list(AAX_CONTENT_TYPES)
+        source=url, client=client, expected_types=list(AAX_CONTENT_TYPES)
     )
     downloaded = await dl.run(target=filepath, force_reload=overwrite_existing)
 
@@ -356,8 +393,7 @@ async def download_aax(
         counter.count_aax()
     elif downloaded.status == Status.DownloadIndividualParts:
         logger.info(
-            "Item %s must be downloaded in parts. Adding parts to queue",
-            filepath
+            "Item %s must be downloaded in parts. Adding parts to queue", filepath
         )
         await _add_audioparts_to_queue(
             client=client,
@@ -460,8 +496,14 @@ def _finished_downloads(output_dir, base_filename, item, quality):
 
 
 async def download_aaxc(
-    client, output_dir, base_filename, item, quality, overwrite_existing,
-    filename_mode, filename_length
+    client,
+    output_dir,
+    base_filename,
+    item,
+    quality,
+    overwrite_existing,
+    filename_mode,
+    filename_length,
 ):
     lr, url, codec = None, None, None
 
@@ -480,14 +522,13 @@ async def download_aaxc(
                     lr, url, codec = await _reuse_voucher(lr_file, item)
                 except DownloadUrlExpired:
                     logger.debug(
-                        "Download url in %s is expired. Refreshing license.",
-                        lr_file
+                        "Download url in %s is expired. Refreshing license.", lr_file
                     )
                     overwrite_existing = True
                 except VoucherNeedRefresh:
                     logger.debug(
                         "Refresh date for voucher %s reached. Refreshing license.",
-                        lr_file
+                        lr_file,
                     )
                     overwrite_existing = True
                 break
@@ -505,8 +546,7 @@ async def download_aaxc(
     else:
         ext = "aaxc"
 
-    filepath = pathlib.Path(
-        output_dir) / f"{base_filename}-{codec}.{ext}"
+    filepath = pathlib.Path(output_dir) / f"{base_filename}-{codec}.{ext}"
     lr_file = filepath.with_suffix(".voucher")
 
     if lr_file.is_file() and not overwrite_existing:
@@ -531,8 +571,7 @@ async def download_aaxc(
             counter.count_aycl()
     elif downloaded.status == Status.DownloadIndividualParts:
         logger.info(
-            "Item %s must be downloaded in parts. Adding parts to queue",
-            filepath
+            "Item %s must be downloaded in parts. Adding parts to queue", filepath
         )
         await _add_audioparts_to_queue(
             client=client,
@@ -543,8 +582,250 @@ async def download_aaxc(
             quality=quality,
             overwrite_existing=overwrite_existing,
             aax_fallback=False,
-            download_mode="aaxc"
+            download_mode="aaxc",
         )
+
+
+class NotSpatial(AudibleCliException):
+    """The title has no spatial audio rendition, so there is nothing to fetch."""
+
+
+class SpatialDownloader:
+    """The one Android phone that decrypts every ``--spatial`` title of a run.
+
+    The phone holds the Widevine L1 key; the host never sees it. The helper
+    is started on first use and shared, and the phone decrypts one title at
+    a time.
+    """
+
+    def __init__(self, serial: str | None = None) -> None:
+        self.serial = serial
+        self._device: L1Device | None = None
+        self._lock = threading.Lock()
+
+    def device(self) -> L1Device:
+        """The started helper (blocking; call it from a worker thread)."""
+        with self._lock:
+            return self._device_locked()
+
+    def _device_locked(self) -> L1Device:
+        """`device()` for a caller that already holds the lock."""
+        if self._device is None:
+            device = L1Device(self.serial)
+            health = device.start()
+            level = health.get("securityLevel")
+            logger.info(
+                "Decrypting on %s: Widevine %s (CDM %s)",
+                device.serial,
+                level,
+                health.get("version"),
+            )
+            if level != "L1":
+                device.close()
+                raise L1DeviceError(f"{device.serial} does not report Widevine L1")
+            self._device = device
+        return self._device
+
+    def decrypt(
+        self,
+        asin: str,
+        encrypted: pathlib.Path,
+        plain: pathlib.Path,
+        mp4,
+        on_event=None,
+    ) -> dict:
+        """Push the encrypted stream, decrypt it on the phone and pull it back.
+
+        Blocking, and serialized: the helper serves one title at a time.
+        """
+        with self._lock:
+            device = self._device_locked()
+            remote_in = f"{REMOTE_DIR}/{asin}.mp4"
+            remote_out = f"{REMOTE_DIR}/{asin}.ec3"
+            try:
+                logger.info(
+                    "Pushing the encrypted stream of %s to %s.", asin, device.serial
+                )
+                device.push(encrypted, remote_in)
+                result = device.call(
+                    "decrypt",
+                    path=remote_in,
+                    output=remote_out,
+                    keyId=mp4.key_id,
+                    iv0=f"{mp4.samples[0].iv:032x}",
+                    frameSize=mp4.frame_size,
+                    chunkFrames=10,
+                    frameCount=len(mp4.samples),
+                    startFrame=0,
+                    runs=mp4.runs(),
+                    on_event=on_event,
+                )
+                device.pull(remote_out, plain)
+            finally:
+                device.shell(f"rm -f {REMOTE_DIR}/*.mp4 {REMOTE_DIR}/*.ec3")
+        if result["syncBad"] or result["errors"]:
+            raise L1DeviceError(
+                f"{device.serial} reported {result['syncBad']} bad frames and "
+                f"{result['errors']} errors for {asin}"
+            )
+        return result
+
+    def close(self) -> None:
+        with self._lock:
+            if self._device is not None:
+                self._device.close()
+                self._device = None
+
+
+async def download_spatial(
+    api_client,
+    output_dir,
+    base_filename,
+    item,
+    overwrite_existing,
+    spatial: SpatialDownloader,
+):
+    """Archive a spatial title (Dolby Atmos, E-AC-3 JOC) as an unencrypted MP4.
+
+    Audible serves spatial titles as Widevine-licensed DASH. The license is
+    obtained on the phone, the stream is decrypted there undecoded, and the
+    plaintext is rebuilt into the original container structure.
+    """
+    asin = item.asin
+    target = pathlib.Path(output_dir) / f"{base_filename}.mp4"
+    sidecar = target.with_suffix(".spatial.json")
+    if target.is_file() and not overwrite_existing:
+        logger.info("File %s already exists. Skip download.", target)
+        return
+
+    logger.info("Requesting the spatial license for %s (%s).", item.full_title, asin)
+    try:
+        content_license = await request_spatial_license(api_client, asin)
+    except RuntimeError as e:
+        raise NotSpatial(f"{asin} has no spatial audio rendition ({e})") from e
+    manifest = fetch_manifest(content_license["license_response"])
+    chapters = (content_license.get("content_metadata") or {}).get("chapter_info") or {}
+    logger.info(
+        "%s: spatial audio, codec %s, %.1f min",
+        item.full_title,
+        manifest.codec,
+        manifest.duration_s / 60,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="audible-spatial-") as tmp_name:
+        tmp = pathlib.Path(tmp_name)
+        encrypted, plain_file = tmp / "encrypted.mp4", tmp / "plain.ec3"
+
+        bar = take_progressbar(
+            target, await asyncio.to_thread(media_size, manifest.media_url)
+        )
+        shown = 0
+
+        def downloaded(done: int, total: int) -> None:
+            nonlocal shown
+            if bar is not None:
+                bar.update(done - shown)
+            shown = done
+
+        await asyncio.to_thread(
+            download_media, manifest.media_url, encrypted, downloaded
+        )
+        if bar is not None:
+            bar.close()
+        data = encrypted.read_bytes()
+        mp4 = parse_cenc_mp4(data)
+        if not mp4.continuous_counter():
+            raise AudibleCliException(
+                f"{asin}: sample IVs are not a continuous AES-CTR counter"
+            )
+        frames, frame_size = len(mp4.samples), mp4.frame_size
+        logger.info(
+            "%s: %.1f MB, %d frames of %d bytes",
+            asin,
+            len(data) / 1e6,
+            frames,
+            frame_size,
+        )
+
+        challenge = await asyncio.to_thread(
+            spatial.device().call, "challenge", pssh=manifest.pssh
+        )
+        license_response = await api_client.post(
+            f"content/{asin}/drmlicense",
+            body={
+                "consumption_type": "Download",
+                "drm_type": "Widevine",
+                "tenant_id": "Audible",
+                "licenseChallenge": challenge["challenge"],
+            },
+        )
+        key_status = (
+            await asyncio.to_thread(
+                spatial.device().call, "response", response=license_response["license"]
+            )
+        )["keyStatus"]
+        if key_status.get("PlayAllowed") != "True":
+            raise AudibleCliException(
+                f"{asin}: the license is not playable: {key_status}"
+            )
+
+        bar = take_progressbar(target, frames)
+        shown = 0
+
+        def decrypted(event: dict) -> None:
+            nonlocal shown
+            if bar is not None:
+                bar.update(event["frames"] - shown)
+            shown = event["frames"]
+
+        result = await asyncio.to_thread(
+            spatial.decrypt, asin, encrypted, plain_file, mp4, decrypted
+        )
+        if bar is not None:
+            bar.update(frames - shown)
+            bar.close()
+        logger.info(
+            "%s: decrypted on the phone in %.0f s", asin, result["elapsedMs"] / 1000
+        )
+
+        plain = plain_file.read_bytes()
+        if len(plain) != frames * frame_size:
+            raise AudibleCliException(
+                f"{asin}: the decrypted stream is {len(plain)} bytes, "
+                f"expected {frames * frame_size}"
+            )
+        bad = sum(
+            1
+            for i in range(0, len(plain), frame_size)
+            if plain[i : i + 2] != b"\x0b\x77"
+        )
+        if bad:
+            raise AudibleCliException(
+                f"{asin}: {bad} of {frames} frames lack the E-AC-3 syncword"
+            )
+        target.write_bytes(
+            await asyncio.to_thread(remux_clear, data, plain, frame_size)
+        )
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "asin": asin,
+                    "title": item.full_title,
+                    "codec": manifest.codec,
+                    "duration_s": manifest.duration_s,
+                    "frame_size": frame_size,
+                    "frames": frames,
+                    "kid": mp4.key_id,
+                    # A checksum of the stream, not a security function.
+                    "md5_ec3": hashlib.md5(plain, usedforsecurity=False).hexdigest(),
+                    "output": target.name,
+                    "chapters": chapters,
+                },
+                indent=2,
+            )
+        )
+    counter.count_spatial()
+    logger.info("File %s saved.", target)
 
 
 class DownloadRun:
@@ -589,6 +870,10 @@ async def consume(run: DownloadRun):
                 continue
 
             await cmd(**kwargs)
+        except NotSpatial as e:
+            # Nothing to fetch for this title; the rest of the selection
+            # is unaffected.
+            logger.warning("%s", e)
         except Exception as e:
             # The bare exception names neither the title nor the kind of
             # file, which leaves nothing to act on.
@@ -612,17 +897,13 @@ async def consume(run: DownloadRun):
 
 async def drain_queue(run: DownloadRun, sim_jobs: int):
     """Work off QUEUE with `sim_jobs` consumers until it is empty."""
-    consumers = [
-        asyncio.create_task(consume(run)) for _ in range(sim_jobs)
-    ]
+    consumers = [asyncio.create_task(consume(run)) for _ in range(sim_jobs)]
     joiner = asyncio.create_task(QUEUE.join())
     try:
         # A consumer only ever finishes by dying. Waiting on them next to the
         # join means such a death surfaces here, instead of leaving
         # QUEUE.join() waiting for items that nobody will pick up anymore.
-        await asyncio.wait(
-            [joiner, *consumers], return_when=asyncio.FIRST_COMPLETED
-        )
+        await asyncio.wait([joiner, *consumers], return_when=asyncio.FIRST_COMPLETED)
         if not joiner.done():
             # A consumer ended while jobs were still queued. Surface why, so
             # the run does not look like it merely finished early.
@@ -647,22 +928,25 @@ async def drain_queue(run: DownloadRun, sim_jobs: int):
 
 
 def queue_job(
-        get_cover,
-        get_pdf,
-        get_annotation,
-        get_chapters,
-        get_aax,
-        get_aaxc,
-        client,
-        output_dir,
-        filename_mode,
-        filename_length,
-        item,
-        cover_sizes,
-        chapter_type,
-        quality,
-        overwrite_existing,
-        aax_fallback
+    get_cover,
+    get_pdf,
+    get_annotation,
+    get_chapters,
+    get_aax,
+    get_aaxc,
+    client,
+    output_dir,
+    filename_mode,
+    filename_length,
+    item,
+    cover_sizes,
+    chapter_type,
+    quality,
+    overwrite_existing,
+    aax_fallback,
+    get_spatial=False,
+    api_client=None,
+    spatial=None,
 ):
     base_filename = item.create_base_filename(filename_mode, filename_length)
 
@@ -675,7 +959,7 @@ def queue_job(
                 "base_filename": base_filename,
                 "item": item,
                 "res": cover_size,
-                "overwrite_existing": overwrite_existing
+                "overwrite_existing": overwrite_existing,
             }
             enqueue(cmd, kwargs)
 
@@ -686,7 +970,7 @@ def queue_job(
             "output_dir": output_dir,
             "base_filename": base_filename,
             "item": item,
-            "overwrite_existing": overwrite_existing
+            "overwrite_existing": overwrite_existing,
         }
         enqueue(cmd, kwargs)
 
@@ -698,7 +982,7 @@ def queue_job(
             "item": item,
             "quality": quality,
             "overwrite_existing": overwrite_existing,
-            "chapter_type": chapter_type
+            "chapter_type": chapter_type,
         }
         enqueue(cmd, kwargs)
 
@@ -708,7 +992,7 @@ def queue_job(
             "output_dir": output_dir,
             "base_filename": base_filename,
             "item": item,
-            "overwrite_existing": overwrite_existing
+            "overwrite_existing": overwrite_existing,
         }
         enqueue(cmd, kwargs)
 
@@ -723,7 +1007,19 @@ def queue_job(
             "overwrite_existing": overwrite_existing,
             "aax_fallback": aax_fallback,
             "filename_mode": filename_mode,
-            "filename_length": filename_length
+            "filename_length": filename_length,
+        }
+        enqueue(cmd, kwargs)
+
+    if get_spatial:
+        cmd = download_spatial
+        kwargs = {
+            "api_client": api_client,
+            "output_dir": output_dir,
+            "base_filename": base_filename,
+            "item": item,
+            "overwrite_existing": overwrite_existing,
+            "spatial": spatial,
         }
         enqueue(cmd, kwargs)
 
@@ -737,7 +1033,7 @@ def queue_job(
             "quality": quality,
             "overwrite_existing": overwrite_existing,
             "filename_mode": filename_mode,
-            "filename_length": filename_length
+            "filename_length": filename_length,
         }
         enqueue(cmd, kwargs)
 
@@ -763,137 +1059,110 @@ def display_counter():
         logger.info("No new files downloaded.")
 
 
-def _spatial_download(ctx: click.Context, param: click.Parameter, value: bool) -> None:
-    """Stop before opening a client or starting any other requested downloads."""
-    if value and not ctx.resilient_parsing:
-        raise click.ClickException(
-            "Spatial audio downloads are unavailable. No files were downloaded."
-        )
-
-
 @click.command("download")
 @click.option(
-    "--output-dir", "-o",
+    "--output-dir",
+    "-o",
     type=click.Path(exists=True, dir_okay=True),
     default=pathlib.Path().cwd(),
-    help="output dir, uses current working dir as default"
+    help="output dir, uses current working dir as default",
 )
 @click.option(
     "--all",
     is_flag=True,
-    help="download all library items, overrides --asin and --title options"
+    help="download all library items, overrides --asin and --title options",
 )
+@click.option("--asin", "-a", multiple=True, help="asin of the audiobook")
 @click.option(
-    "--asin", "-a",
-    multiple=True,
-    help="asin of the audiobook"
+    "--title", "-t", multiple=True, help="title of the audiobook (partial search)"
 )
+@click.option("--aax", is_flag=True, help="Download book in aax format")
 @click.option(
-    "--title", "-t",
-    multiple=True,
-    help="title of the audiobook (partial search)"
-)
-@click.option(
-    "--aax",
-    is_flag=True,
-    help="Download book in aax format"
-)
-@click.option(
-    "--aaxc",
-    is_flag=True,
-    help="Download book in aaxc format incl. voucher file"
+    "--aaxc", is_flag=True, help="Download book in aaxc format incl. voucher file"
 )
 @click.option(
     "--aax-fallback",
     is_flag=True,
-    help="Download book in aax format and fallback to aaxc, if former is not supported."
+    help="Download book in aax format and fallback to aaxc, if former is not supported.",
 )
 @click.option(
     "--spatial",
     is_flag=True,
-    expose_value=False,
-    callback=_spatial_download,
-    help="Reserved for spatial audio. Currently stops without downloading any files."
+    help=(
+        "Download spatial audio titles (Dolby Atmos) as unencrypted MP4, decrypted "
+        "on a Widevine L1 Android phone connected over adb."
+    ),
 )
 @click.option(
-    "--quality", "-q",
+    "--device",
+    "-d",
+    default=None,
+    help=(
+        "adb serial of the phone that decrypts --spatial titles "
+        "(default: the only connected device)."
+    ),
+)
+@click.option(
+    "--quality",
+    "-q",
     default="best",
     show_default=True,
     type=click.Choice(QUALITIES),
-    help="download quality"
+    help="download quality",
 )
 @click.option(
-    "--pdf",
-    is_flag=True,
-    help="downloads the pdf in addition to the audiobook"
+    "--pdf", is_flag=True, help="downloads the pdf in addition to the audiobook"
 )
 @click.option(
-    "--cover",
-    is_flag=True,
-    help="downloads the cover in addition to the audiobook"
+    "--cover", is_flag=True, help="downloads the cover in addition to the audiobook"
 )
 @click.option(
     "--cover-size",
-    type=click.Choice(["252", "315", "360", "408", "500", "558", "570", "882",
-                       "900", "1215"]),
+    type=click.Choice(
+        ["252", "315", "360", "408", "500", "558", "570", "882", "900", "1215"]
+    ),
     default=["500"],
     multiple=True,
-    help="The cover pixel size. This option can be provided multiple times."
+    help="The cover pixel size. This option can be provided multiple times.",
 )
-@click.option(
-    "--chapter",
-    is_flag=True,
-    help="Saves chapter metadata as JSON file."
-)
+@click.option("--chapter", is_flag=True, help="Saves chapter metadata as JSON file.")
 @click.option(
     "--chapter-type",
     default="config",
     type=click.Choice(
         [*API_CHAPTER_TYPES, CLI_CHAPTER_TYPE_CONFIG], case_sensitive=False
     ),
-    help="The chapter type."
+    help="The chapter type.",
 )
 @click.option(
     "--annotation",
     is_flag=True,
-    help="saves the annotations (e.g. bookmarks, notes) as JSON file"
+    help="saves the annotations (e.g. bookmarks, notes) as JSON file",
 )
 @start_date_option
 @end_date_option
+@click.option("--no-confirm", "-y", is_flag=True, help="start without confirm")
+@click.option("--overwrite", is_flag=True, help="rename existing files")
 @click.option(
-    "--no-confirm", "-y",
-    is_flag=True,
-    help="start without confirm"
+    "--ignore-errors", is_flag=True, help="ignore errors and continue with the rest"
 )
 @click.option(
-    "--overwrite",
-    is_flag=True,
-    help="rename existing files"
-)
-@click.option(
-    "--ignore-errors",
-    is_flag=True,
-    help="ignore errors and continue with the rest"
-)
-@click.option(
-    "--jobs", "-j",
+    "--jobs",
+    "-j",
     type=click.IntRange(min=1),
     default=3,
     show_default=True,
-    help="number of simultaneous downloads"
+    help="number of simultaneous downloads",
 )
+@click.option("--no-progress", is_flag=True, help="do not show progress bars")
 @click.option(
-    "--no-progress",
-    is_flag=True,
-    help="do not show progress bars"
-)
-@click.option(
-    "--filename-mode", "-f",
+    "--filename-mode",
+    "-f",
     type=click.Choice(
         ["config", "ascii", "asin_ascii", "unicode", "asin_unicode", "asin_only"]
     ),
     default="config",
-    help="Filename mode to use. [default: config]"
+    help="Filename mode to use. [default: config]",
 )
 @click.option(
     "--filename-length",
@@ -906,12 +1175,10 @@ def _spatial_download(ctx: click.Context, param: click.Parameter, value: bool) -
 @click.option(
     "--resolve-podcasts",
     is_flag=True,
-    help="Resolve podcasts to download a single episode via asin or title"
+    help="Resolve podcasts to download a single episode via asin or title",
 )
 @click.option(
-    "--ignore-podcasts",
-    is_flag=True,
-    help="Ignore a podcast if it has episodes"
+    "--ignore-podcasts", is_flag=True, help="Ignore a podcast if it has episodes"
 )
 @bunch_size_option
 @pass_session
@@ -927,8 +1194,7 @@ async def cli(session, api_client, **params):
     titles = params.get("title")
     if get_all and (asins or titles):
         raise click.BadOptionUsage(
-            "--all",
-            "`--all` can not be used together with `--asin` or `--title`"
+            "--all", "`--all` can not be used together with `--asin` or `--title`"
         )
 
     # what to download
@@ -942,13 +1208,24 @@ async def cli(session, api_client, **params):
             )
         get_aax = True
         if get_aaxc:
-            logger.warning("--aaxc is redundant with --aax-fallback (fallback already uses aaxc).")
+            logger.warning(
+                "--aaxc is redundant with --aax-fallback (fallback already uses aaxc)."
+            )
+    get_spatial = params.get("spatial")
     get_annotation = params.get("annotation")
     get_chapters = params.get("chapter")
     get_cover = params.get("cover")
     get_pdf = params.get("pdf")
     if not any(
-        [get_aax, get_aaxc, get_annotation, get_chapters, get_cover, get_pdf]
+        [
+            get_aax,
+            get_aaxc,
+            get_spatial,
+            get_annotation,
+            get_chapters,
+            get_cover,
+            get_pdf,
+        ]
     ):
         raise click.BadOptionUsage(
             "",
@@ -956,13 +1233,15 @@ async def cli(session, api_client, **params):
             "  Audio formats:\n"
             "    --aax          Download as AAX format\n"
             "    --aaxc         Download as AAXC format (recommended)\n"
-            "    --aax-fallback Download as AAX with fallback to AAXC\n\n"
+            "    --aax-fallback Download as AAX with fallback to AAXC\n"
+            "    --spatial      Download spatial audio (Dolby Atmos), decrypted "
+            "on a Widevine L1 Android phone\n\n"
             "  Additional content:\n"
             "    --pdf          Download PDF (if available)\n"
             "    --cover        Download cover image\n"
             "    --chapter      Download chapter metadata\n"
             "    --annotation   Download annotations/bookmarks\n\n"
-            "Example: audible download --aaxc -a <ASIN>"
+            "Example: audible download --aaxc -a <ASIN>",
         )
 
     # additional options
@@ -980,7 +1259,7 @@ async def cli(session, api_client, **params):
             "",
             "Cannot use --ignore-podcasts with --resolve-podcasts. "
             "Choose one: either resolve podcasts to individual episodes, "
-            "or ignore them entirely."
+            "or ignore them entirely.",
         )
     bunch_size = session.params.get("bunch_size")
 
@@ -988,27 +1267,32 @@ async def cli(session, api_client, **params):
     end_date = session.params.get("end_date")
     if all([start_date, end_date]) and start_date > end_date:
         raise click.BadOptionUsage(
-            "",
-            "Start date must be before or equal to the end date."
+            "", "Start date must be before or equal to the end date."
         )
 
     if start_date is not None:
         logger.info(
-            "Selected start date: %s",
-            start_date.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            "Selected start date: %s", start_date.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         )
     if end_date is not None:
         logger.info("Selected end date: %s", end_date.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
 
+    # Started on first use, so that a run without a spatial job needs no phone
+    spatial = SpatialDownloader(params.get("device"))
+
     chapter_type = params.get("chapter_type")
     if chapter_type == CLI_CHAPTER_TYPE_CONFIG:
-        chapter_type = session.config.get_profile_option(
-            session.selected_profile, "chapter_type") or "Tree"
+        chapter_type = (
+            session.config.get_profile_option(session.selected_profile, "chapter_type")
+            or "Tree"
+        )
 
     filename_mode = params.get("filename_mode")
     if filename_mode == "config":
-        filename_mode = session.config.get_profile_option(
-            session.selected_profile, "filename_mode") or "ascii"
+        filename_mode = (
+            session.config.get_profile_option(session.selected_profile, "filename_mode")
+            or "ascii"
+        )
 
     filename_length = params.get("filename_length")
 
@@ -1040,7 +1324,18 @@ async def cli(session, api_client, **params):
         asins = []
         titles = []
         for i in library:
+            # The library metadata says which titles are spatial; asking
+            # Audible for a spatial license of the others would only be
+            # answered with a denial.
+            if get_spatial and not i.has_spatial_audio():
+                continue
             jobs.append(i.asin)
+        if get_spatial:
+            logger.info(
+                "%d of %d library titles are spatial audio.",
+                len(jobs),
+                len(library),
+            )
 
     for asin in asins:
         if library.has_asin(asin):
@@ -1092,9 +1387,7 @@ async def cli(session, api_client, **params):
 
             items.remove(item)
             if item._children is None:
-                await item.get_child_items(
-                    start_date=start_date, end_date=end_date
-                )
+                await item.get_child_items(start_date=start_date, end_date=end_date)
 
             for i in item._children:
                 if i.asin not in jobs:
@@ -1113,7 +1406,10 @@ async def cli(session, api_client, **params):
                 get_chapters=get_chapters,
                 get_aax=get_aax,
                 get_aaxc=get_aaxc,
+                get_spatial=get_spatial,
                 client=client,
+                api_client=api_client,
+                spatial=spatial,
                 output_dir=odir,
                 filename_mode=filename_mode,
                 filename_length=filename_length,
@@ -1122,13 +1418,16 @@ async def cli(session, api_client, **params):
                 chapter_type=chapter_type,
                 quality=quality,
                 overwrite_existing=overwrite_existing,
-                aax_fallback=aax_fallback
+                aax_fallback=aax_fallback,
             )
 
     # schedule the consumer
     run = DownloadRun(ignore_errors)
     # One reserved row per consumer, which is the most bars that can be
     # alive at once, plus one for the running total.
-    with docked_progress(sim_jobs, enabled=show_progress, total=QUEUE.qsize()):
-        await drain_queue(run, sim_jobs)
+    try:
+        with docked_progress(sim_jobs, enabled=show_progress, total=QUEUE.qsize()):
+            await drain_queue(run, sim_jobs)
+    finally:
+        spatial.close()
     run.raise_for_errors()

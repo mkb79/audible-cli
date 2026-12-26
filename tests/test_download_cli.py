@@ -5,8 +5,6 @@ of it, the command also has to raise on them. Without this test, deleting the
 `run.raise_for_errors()` call would leave every other test green.
 """
 
-from unittest import mock
-
 import pytest
 from click.testing import CliRunner
 
@@ -113,19 +111,3 @@ def test_succeeds_when_every_job_worked(
 
     assert result.exception is None, result.output
     assert result.exit_code == 0
-
-
-@pytest.mark.parametrize(
-    "selection", [("--all",), ("--asin", "BOOK", "--cover", "--ignore-errors")]
-)
-def test_spatial_stops_before_authentication_or_downloads(tmp_path, selection):
-    with mock.patch.object(Session, "get_client") as get_client:
-        result = CliRunner().invoke(
-            cmd_download.cli, [*selection, "--output-dir", str(tmp_path), "--spatial"]
-        )
-
-    get_client.assert_not_called()
-    assert result.exit_code == 1
-    assert result.stdout == ""
-    assert "Spatial audio downloads are unavailable" in result.stderr
-    assert not list(tmp_path.iterdir())

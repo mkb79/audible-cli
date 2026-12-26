@@ -108,6 +108,11 @@ Prebuilt binaries are available on the [releases page](https://github.com/mkb79/
 > arm64, which uses `pycryptodome` because `cryptography` publishes no wheel
 > for it. Either way you are not on the slow pure-Python fallback.
 
+> ℹ️ The executables also contain the Android helper that `audible download
+> --spatial` pushes to the phone, so that works from them without a JDK. When
+> building one yourself, see
+> [The on-device helper is built from source](#the-on-device-helper-is-built-from-source).
+
 **Windows** — [x86_64 onedir](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_x86_64_dir.zip) (recommended), [x86_64 onefile](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_x86_64.zip)  
 Also on ARM: [arm64 onedir](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_arm64_dir.zip), [arm64 onefile](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_arm64.zip)
 
@@ -198,6 +203,7 @@ a specific profile, run `audible -P android library list` or
 | List titles marked as spatial audio | `audible library list --spatial` |
 | Export library to JSON | `audible library export --format json --output library.json` |
 | Export spatial titles to CSV | `audible library export --spatial --format csv --output spatial.csv` |
+| Download a spatial audio title (decrypts on a Widevine L1 phone over adb) | `audible download --spatial --asin B0DWB2R952` |
 | Add to wishlist | `audible wishlist add --asin B004V00AEG` |
 | Download since date | `audible download --start-date "2023-01-01" --aaxc --all` |
 | Switch profile | `audible -P germany library list` |
@@ -392,8 +398,65 @@ The filter uses the audio assets in your library metadata. Titles without
 a spatial label are left out. You can use any profile without connecting
 a phone. A library with no matches produces an empty list.
 
-`audible download --spatial` is a placeholder. It exits with status 1
-before downloading anything, even if you also select another format.
+### Downloading spatial audio
+
+Audible delivers spatial titles (Dolby Atmos, E-AC-3 JOC) as streams whose
+Widevine key only ever exists inside a Widevine L1 trusted execution
+environment. `audible download --spatial` borrows one: an Android phone with
+genuine L1 Widevine connected over USB (adb). The phone obtains the license and
+decrypts the bitstream *without decoding it*, so the result is a lossless,
+unencrypted copy of the original stream in its original container.
+
+```shell
+audible download --spatial --asin B0DWB2R952 -o ~/audiobooks
+audible download --spatial --all -o ~/audiobooks       # the spatial titles in your library
+audible download --spatial --asin B0DWB2R952 --device 1234567   # several phones connected
+```
+
+What the phone needs:
+
+- genuine **Widevine L1** that the license server accepts;
+- **USB debugging** enabled (nothing is installed: a small helper is pushed to
+  `/data/local/tmp` and started with `app_process`; the screen may be off, no
+  root needed);
+- a license that does not require a secure decoder.
+
+The same helper runs unmodified on Android 5.1 and Android 10. The first time a
+phone is used from the adb shell user it performs the standard Widevine
+provisioning round-trip with Google (a few seconds). `--spatial` combines with
+`--cover`, `--chapter` and the other additional content; a selected title
+without a spatial rendition is skipped with a warning, not treated as a
+failure. Output files:
+
+| File | Content |
+|---|---|
+| `<title>.mp4` | unencrypted MP4 holding the E-AC-3 JOC stream, original structure and timing |
+| `<title>.spatial.json` | metadata, chapters and a checksum of the stream |
+
+The transfer dominates: a 54-minute title takes about 9 minutes over a slow
+link to the phone, roughly 4 of them moving the stream to and from it.
+
+### The on-device helper is built from source
+
+The helper (`src/audible_cli/_l1/java`) is not stored as a compiled jar in git.
+It is compiled when needed:
+
+- **Packages.** Building an sdist or a wheel compiles it and ships
+  `audible-l1.jar` inside the package, so installing a release needs no build
+  tools. The standalone executables include it too.
+- **A checkout.** With an editable install the jar is built the first time a
+  `--spatial` download runs, and whenever the source has changed since.
+- **By hand.** `python -m audible_cli._l1.build_jar` (`--check` reports whether it
+  is up to date). Run this before PyInstaller builds a standalone executable,
+  and pass `--collect-data audible_cli` so the jar goes in.
+
+Building needs a JDK (`javac`) and a DEX compiler: the Android SDK's `d8`
+(build-tools) or legacy `dx` if installed, otherwise R8 is downloaded once from
+Google Maven (set `AUDIBLE_L1_NO_DOWNLOAD=1` to forbid that, or `D8`/`R8_JAR` to
+point at a copy). The Android platform jar is not required; the helper compiles
+against the compile-time stand-ins in `src/audible_cli/_l1/stubs`. To build a
+package without a JDK, set `AUDIBLE_L1_SKIP_JAR=1`; `--spatial` then needs a
+JDK at run time.
 
 ---
 

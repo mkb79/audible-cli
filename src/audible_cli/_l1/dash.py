@@ -108,6 +108,14 @@ def fetch_manifest(url: str, client: httpx.Client | None = None) -> Manifest:
     )
 
 
+def media_size(url: str, client: httpx.Client | None = None) -> int:
+    """Size of the media file a segment-base URL serves, for a progress bar."""
+    client = client or httpx.Client(timeout=60, follow_redirects=True)
+    response = client.head(url, headers={"User-Agent": PLAYER_UA})
+    response.raise_for_status()
+    return int(response.headers.get("content-length", "0"))
+
+
 def download_media(
     url: str, target: pathlib.Path, progress=None, client: httpx.Client | None = None
 ) -> int:
