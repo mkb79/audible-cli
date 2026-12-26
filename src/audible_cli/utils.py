@@ -29,6 +29,7 @@ from PIL import Image
 from ._android_login import android_login
 from ._dialog import ask, confirm, say
 from .constants import DEFAULT_AUTH_FILE_ENCRYPTION
+from .exceptions import AudibleCliException
 from .progress import progress_disabled, take_progressbar
 
 
@@ -269,7 +270,7 @@ def build_auth_file(
     if android:
         # Android app profile + device-code login: the browser confirms a
         # short code, so neither username nor password are used here.
-        auth = android_login(locale=country_code, say=say)
+        auth = android_login(locale=country_code)
     elif external_login:
         auth = Authenticator.from_login_external(
             locale=country_code,
@@ -285,13 +286,12 @@ def build_auth_file(
             cvf_callback=prompt_cvf_callback,
             approval_callback=prompt_approval_callback)
 
-    device_name = auth.device_info["device_name"]
-    logger.info("Successfully registered %s.", device_name)
-
     if not filename.parent.exists():
         filename.parent.mkdir(parents=True)
 
     auth.to_file(**file_options)
+    device_name = (auth.device_info or {}).get("device_name") or "the device"
+    logger.info("Successfully registered %s.", device_name)
 
 
 #: What makes a document an auth file: the registration of a device, or
@@ -401,11 +401,6 @@ def read_auth_text(
     Raises:
         AudibleCliException: If the file does not open.
     """
-    # Imported here rather than at the top: `exceptions` takes
-    # `parse_api_datetime` from this module, so the two cannot both
-    # import each other while they are being read.
-    from .exceptions import AudibleCliException  # noqa: PLC0415
-
     if shape == "plain":
         return auth_file.read_text(encoding="utf-8")
 
@@ -498,11 +493,6 @@ def read_auth_file(
     Raises:
         AudibleCliException: If the file does not open.
     """
-    # Imported here rather than at the top: `exceptions` takes
-    # `parse_api_datetime` from this module, so the two cannot both
-    # import each other while they are being read.
-    from .exceptions import AudibleCliException  # noqa: PLC0415
-
     try:
         auth = Authenticator.from_file(auth_file, password=password)
     except Exception as error:

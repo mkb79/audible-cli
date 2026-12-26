@@ -1,97 +1,194 @@
-"""Android-profile device-code login: wire format and CLI wiring.
-
-Amazon is replaced by a fake so no network is touched.
-"""
+"""Exercise the login against a fake Amazon and the installed Audible library."""
 
 from __future__ import annotations
 
 import base64
+import json
+from unittest import mock
 
 import httpx
 import pytest
-from audible.localization import Locale
+import rsa
+from audible import Authenticator
 from click.testing import CliRunner
+from pyasn1.codec.der.encoder import encode
+from pyasn1.type import univ
 
 from audible_cli import _android_login
+from audible_cli._android_login import AndroidLoginError, android_login
 from audible_cli.cmds import cmd_manage
 from audible_cli.config import Session
+from audible_cli.utils import build_auth_file
 
 
-def _response(status: int, payload: dict) -> httpx.Response:
-    return httpx.Response(
-        status, json=payload, request=httpx.Request("POST", "https://api.amazon.com/x")
-    )
+PAIR = {
+    "public_code": "ABCDE",
+    "private_code": "private-test-code",
+    "expires_in": 600,
+    "polling_interval_in_seconds": 2,
+}
 
 
-# A PKCS#8 RSA key as bare base64, the way Android registrations return it.
-DER_B64 = base64.b64encode(b"\x30\x82\x02\x4d\x02\x01\x00" + b"\x00" * 40).decode()
+@pytest.fixture(scope="module")
+def keys():
+    """One disposable RSA key, in each format returned by registration."""
+    _, key = rsa.newkeys(1024)
+    algorithm = univ.Sequence()
+    algorithm[0] = univ.ObjectIdentifier("1.2.840.113549.1.1.1")
+    algorithm[1] = univ.Null("")
+    info = univ.Sequence()
+    info[0] = univ.Integer(0)
+    info[1] = algorithm
+    info[2] = univ.OctetString(key.save_pkcs1("DER"))
+    return base64.b64encode(encode(info)).decode(), key.save_pkcs1().decode()
 
 
-def test_normalize_private_key_wraps_bare_der_in_pem():
-    pem = _android_login.normalize_private_key(DER_B64)
-    assert pem.startswith("-----BEGIN PRIVATE KEY-----\n")
-    assert pem.rstrip().endswith("-----END PRIVATE KEY-----")
-    assert "".join(pem.split("\n")[1:-2]) == DER_B64
-
-
-def test_normalize_private_key_keeps_pem():
-    pem = "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----"
-    assert _android_login.normalize_private_key(pem) == pem + "\n"
-
-
-def test_registration_credentials(monkeypatch):
-    monkeypatch.setattr(_android_login.time, "time", lambda: 1000.0)
-    serial = "S" * 40
-    response = _response(200, {"response": {"success": {
-        "tokens": {
-            "bearer": {"access_token": "at", "refresh_token": "rt", "expires_in": 3600},
-            "mac_dms": {"adp_token": "adp", "device_private_key": DER_B64},
-            "website_cookies": [{"Name": "x", "Value": '"y"'}],
+def registration(key, **extensions):
+    tokens = {
+        "bearer": {
+            "access_token": "Atna|example",
+            "refresh_token": "Atnr|example",
+            "expires_in": "3600",
         },
-        "extensions": {"device_info": {"device_serial_number": serial}},
-    }}})
-    creds = _android_login.registration_credentials(response, serial)
-    assert creds["access_token"] == "at"  # noqa: S105 (a fake token)
-    assert creds["expires"] == 4600.0
-    assert creds["website_cookies"] == {"x": "y"}
-    assert creds["device_private_key"].startswith("-----BEGIN PRIVATE KEY-----")
+        "mac_dms": {
+            "adp_token": "{enc:a}{key:b}{iv:c}{name:d}{serial:Mg==}",
+            "device_private_key": key,
+        },
+        "website_cookies": [{"Name": "x", "Value": '"y"'}],
+    }
+    success = {"tokens": tokens, "extensions": extensions}
+    return httpx.Response(200, json={"response": {"success": success}})
 
 
-def test_registration_rejects_other_device():
-    serial = "S" * 40
-    response = _response(200, {"response": {"success": {
-        "tokens": {"bearer": {"access_token": "a", "refresh_token": "r", "expires_in": 1},
-                  "mac_dms": {"adp_token": "d", "device_private_key": DER_B64}},
-        "extensions": {"device_info": {"device_serial_number": "other"}},
-    }}})
-    with pytest.raises(_android_login.AndroidLoginError, match="another device"):
-        _android_login.registration_credentials(response, serial)
+@pytest.fixture
+def amazon(monkeypatch):
+    """Only replace the transport. Keep the client, URLs and serialization real."""
+    transport = mock.Mock()
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    return transport
 
 
-def test_device_code_flow_polls_until_confirmed(monkeypatch):
-    posts = []
-    answers = [
-        _response(200, {"public_code": "ABCDE", "private_code": "p",
-                        "expires_in": 600, "polling_interval_in_seconds": 1}),
-        _response(401, {"error": "unauthorized"}),
-        _response(200, {"response": {"success": {"tokens": {
-            "bearer": {"access_token": "a", "refresh_token": "r", "expires_in": 3600},
-            "mac_dms": {"adp_token": "d", "device_private_key": DER_B64}}}}}),
+@pytest.fixture
+def clock(monkeypatch):
+    fake = mock.Mock()
+    fake.monotonic.return_value = 0
+    fake.time.return_value = 1000
+
+    def advance(seconds):
+        fake.monotonic.return_value += seconds
+
+    fake.sleep.side_effect = advance
+    monkeypatch.setattr(_android_login, "time", fake)
+    return fake
+
+
+@pytest.mark.parametrize("password", [None, "file password"])
+@pytest.mark.parametrize("format_index", [0, 1], ids=["pkcs8", "rsa-pem"])
+def test_registration_can_be_saved_reopened_and_used(
+    *, tmp_path, keys, format_index, password, amazon, clock, capsys
+):
+    # The optional device name can be absent. Even then, the file has to
+    # reach disk and sign a request with the library's selected provider.
+    amazon.side_effect = [
+        httpx.Response(200, json=PAIR),
+        httpx.Response(401, json={"error": "unauthorized"}),
+        registration(keys[format_index]),
     ]
-    monkeypatch.setattr(_android_login.time, "sleep", lambda s: None)
-    monkeypatch.setattr(_android_login, "_post",
-                        lambda url, body, headers: (posts.append((url, body)), answers.pop(0))[1])
-    lines = []
-    say = lambda *a, **k: lines.append(" ".join(str(x) for x in a))  # noqa: E731
-    response = _android_login.device_code_registration(Locale("us"), "S" * 40, say)
-    assert "success" in response.json()["response"]
-    assert posts[0][0].endswith("/auth/create/codepair")
-    assert posts[0][1]["code_data"]["device_type"] == _android_login.DEVICE_TYPE
-    register = posts[1][1]
-    assert register["registration_data"]["app_name"] == "com.audible.application"
-    assert register["registration_data"]["device_serial"] == "S" * 40
-    assert register["auth_data"]["code_pair"] == {"public_code": "ABCDE", "private_code": "p"}
-    assert any("ABCDE" in line for line in lines)
+    path = tmp_path / "auth.json"
+    build_auth_file(str(path), None, None, "de", file_password=password, android=True)
+    auth = Authenticator.from_file(path, password=password)
+    assert auth.locale.country_code == "de"
+    assert auth.expires == 4600
+    assert auth.website_cookies == {"x": "y"}
+    request = httpx.Request("GET", "https://example.invalid/library")
+    signed = next(auth.auth_flow(request))
+    assert signed.headers["x-adp-signature"]
+    output = capsys.readouterr()
+    assert not output.out
+    assert "https://www.amazon.de/code" in output.err
+    assert PAIR["public_code"] in output.err
+    assert PAIR["private_code"] not in output.err
+    assert "Atnr|" not in output.err
+    assert keys[format_index] not in output.err
+
+    create, poll, confirmed = [call.args[0] for call in amazon.call_args_list]
+    assert create.url == "https://api.amazon.de/auth/create/codepair"
+    assert poll.url == "https://api.amazon.de/auth/register"
+    assert poll.content == confirmed.content
+    assert poll.headers["x-amzn-identity-auth-domain"] == "api.amazon.de"
+    device = json.loads(create.content)["code_data"]
+    register = json.loads(poll.content)
+    assert register["registration_data"]["device_type"] == device["device_type"]
+    assert register["registration_data"]["device_serial"] == device["device_serial"]
+    assert register["auth_data"]["code_pair"] == {
+        "public_code": PAIR["public_code"],
+        "private_code": PAIR["private_code"],
+    }
+
+
+def test_polling_honours_backoff_then_resumes_the_normal_interval(amazon, clock, keys):
+    amazon.side_effect = [
+        httpx.Response(200, json=PAIR),
+        httpx.ConnectError("offline"),
+        httpx.Response(503),
+        httpx.Response(429, headers={"Retry-After": "21"}),
+        httpx.Response(401, json={"response": {"error": {"code": "Unauthorized"}}}),
+        registration(keys[0]),
+    ]
+    android_login("us")
+    assert clock.sleep.call_args_list == [mock.call(s) for s in (2, 4, 8, 21, 2)]
+
+
+def test_expiry_stops_polling_even_during_backoff(amazon, clock):
+    amazon.side_effect = [
+        httpx.Response(200, json={**PAIR, "expires_in": 5}),
+        httpx.Response(429, headers={"Retry-After": "90"}),
+    ]
+    with pytest.raises(AndroidLoginError, match="expired"):
+        android_login("us")
+    assert clock.monotonic() == 5
+    assert amazon.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.ConnectError("unavailable"),
+        httpx.Response(500, text="unavailable"),
+        httpx.Response(200, json=[]),
+        httpx.Response(200, json={**PAIR, "private_code": ""}),
+        httpx.Response(200, json={**PAIR, "expires_in": "nan"}),
+        httpx.Response(200, json={**PAIR, "polling_interval_in_seconds": False}),
+    ],
+)
+def test_invalid_code_pair_does_not_start_polling(amazon, clock, response):
+    amazon.side_effect = [response]
+    with pytest.raises(AndroidLoginError):
+        android_login("us")
+    clock.sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        (httpx.Response(401, json={"error": "invalid_request"}), "rejected"),
+        (httpx.Response(200, json={"response": {"success": {}}}), "credentials"),
+        (registration(None), "credentials"),
+        (registration("AAAA"), "private key"),
+        (
+            registration("AAAA", device_info={"device_serial_number": "other"}),
+            "another device",
+        ),
+    ],
+)
+def test_bad_registration_never_writes_an_auth_file(
+    amazon, clock, response, reason, tmp_path
+):
+    amazon.side_effect = [httpx.Response(200, json=PAIR), response]
+    path = tmp_path / "new.json"
+    with pytest.raises(AndroidLoginError, match=reason):
+        build_auth_file(path, None, None, "us", android=True)
+    assert not path.exists()
 
 
 def test_cli_android_flag_skips_credentials(monkeypatch):
@@ -120,8 +217,20 @@ def test_cli_default_login_still_asks_for_credentials(monkeypatch):
     runner = CliRunner()
     result = runner.invoke(
         cmd_manage.cli,
-        ["auth-file", "add", "-f", "iphone.json", "-cc", "us", "-p", "",
-         "-au", "someone@example.com", "-ap", "secret"],
+        [
+            "auth-file",
+            "add",
+            "-f",
+            "iphone.json",
+            "-cc",
+            "us",
+            "-p",
+            "",
+            "-au",
+            "someone@example.com",
+            "-ap",
+            "secret",
+        ],
         obj=session,
     )
     assert result.exit_code == 0, result.output

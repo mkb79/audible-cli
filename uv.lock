@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11, <3.15"
 
 [[package]]
@@ -35,7 +35,7 @@ wheels = [
 
 [[package]]
 name = "audible"
-version = "0.12.0"
+version = "0.13.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -43,11 +43,12 @@ dependencies = [
     { name = "pbkdf2" },
     { name = "pillow" },
     { name = "pyaes" },
+    { name = "pyasn1" },
     { name = "rsa" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/02/f2/ae93d76bae1dcb77484de0a1e5657b38cff1f436959fc0e4a86e8d543b6e/audible-0.12.0.tar.gz", hash = "sha256:f7a7bb07af34b81d8330a1919ccfb7e44faed91d4f965a072ef6449ddd42768b", size = 64600, upload-time = "2026-07-23T10:45:14.643Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c9/4a/50502d1efcd2f5588ba0ae7ae9f84325b2d9b82928e49354e8e69bef2a09/audible-0.13.1.tar.gz", hash = "sha256:b3d1d68b9725d74058d5967b755af13d1249a72cb62dbe06d10c70ac57710823", size = 65702, upload-time = "2026-10-24T08:10:34.517Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a0/49/a7765d7a1a28c0e693d84ee3deb0e243799814eb3732dcf8ae3cdccc0a26/audible-0.12.0-py3-none-any.whl", hash = "sha256:c8065d30a99f5aef804d166264aac4eceb056ea662bb5a58ccff63a54c914f13", size = 80222, upload-time = "2026-07-23T10:45:13.279Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/cb/059b55da710bca9b884a84162d4ebbf33482043d6619a2e0bfea7895cc49/audible-0.13.1-py3-none-any.whl", hash = "sha256:616d70d6bdc352c7b01ebd38f7a351748ee1a561eb5d1db91feb9c902d72a545", size = 81425, upload-time = "2026-10-24T08:10:33.221Z" },
 ]
 
 [package.optional-dependencies]
@@ -87,17 +88,19 @@ pycryptodome = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "pyasn1" },
     { name = "pyinstaller" },
     { name = "pytest" },
+    { name = "rsa" },
     { name = "ruff" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "aiofiles", specifier = ">=25.1.0" },
-    { name = "audible", specifier = ">=0.11.0" },
-    { name = "audible", extras = ["cryptography"], marker = "extra == 'cryptography'", specifier = ">=0.11.0" },
-    { name = "audible", extras = ["pycryptodome"], marker = "extra == 'pycryptodome'", specifier = ">=0.11.0" },
+    { name = "audible", specifier = ">=0.13.1" },
+    { name = "audible", extras = ["cryptography"], marker = "extra == 'cryptography'", specifier = ">=0.13.1" },
+    { name = "audible", extras = ["pycryptodome"], marker = "extra == 'pycryptodome'", specifier = ">=0.13.1" },
     { name = "click", specifier = ">=8.4.2" },
     { name = "colorama", marker = "sys_platform == 'win32'", specifier = ">=0.4.6" },
     { name = "httpx", specifier = ">=0.27.2,<0.29" },
@@ -113,8 +116,10 @@ provides-extras = ["cryptography", "pycryptodome"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "pyasn1", specifier = ">=0.6.1" },
     { name = "pyinstaller" },
     { name = "pytest", specifier = ">=8.4.2" },
+    { name = "rsa", specifier = ">=4.9.1" },
     { name = "ruff", specifier = "==0.16.4" },
 ]
 

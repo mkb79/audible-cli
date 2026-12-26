@@ -1,25 +1,10 @@
-"""Android-profile device-code login.
+"""Amazon device-code login for Android profiles.
 
-Why this exists: ``audible`` registers a device with the iPhone app profile.
-Since about October 2026 Audible answers ``licenserequest`` from
-iPhone-registered devices with ``Denied`` (``CustomerThrottled``) across whole
-libraries (LibationOrg/Libation#2110, mkb79/Audible#909), and Widevine
-licenses for spatial audio are only issued to Android-profile registrations
-anyway. Android-profile registrations keep working.
-
-The login itself uses Amazon's device-code flow (the same one the apps use
-when you "register a device with a code"): the CLI asks Amazon for a code
-pair, you confirm the short code at ``https://www.amazon.<domain>/code`` in a
-browser that is signed in to your Audible account, and the CLI polls until
-Amazon registers the device. No password is ever typed into the terminal.
-
-Adapted from mkb79's audible-cli test-login plugin and the device-code login
-proposed in mkb79/Audible#906.
+Adapted from mkb79's test-login plugin and mkb79/Audible#906.
 """
 
 from __future__ import annotations
 
-import base64
 import math
 import secrets
 import string
@@ -28,11 +13,13 @@ from typing import Any
 
 import httpx
 from audible import Authenticator
+from audible.crypto_provider import get_crypto_providers
 from audible.localization import Locale
 
+from ._dialog import say
+from .exceptions import AudibleCliException
 
-# The Audible for Android app profile (values cross-checked against the
-# current Android APK and the working community scripts).
+
 DEVICE_TYPE = "A10KISP2GWF0E4"
 USER_AGENT = (
     "Mozilla/5.0 (Linux; Android 10; SM-G960U1) "
@@ -55,236 +42,228 @@ CODE_PAIR_TOKEN_TYPES = ["bearer", "mac_dms", "website_cookies"]
 TIMEOUT = httpx.Timeout(25.0)
 
 
-class AndroidLoginError(RuntimeError):
-    """Amazon refused the device-code login, or answered unexpectedly."""
+class AndroidLoginError(AudibleCliException):
+    """The device-code login did not produce usable credentials."""
 
 
-def _json_object(response: httpx.Response) -> dict[str, Any]:
+def _response_data(response: httpx.Response) -> dict[str, Any]:
     try:
         data = response.json()
     except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _amazon_error(response: httpx.Response) -> tuple[str | None, str | None]:
-    data = _json_object(response)
-    nested = data.get("response")
-    error = data.get("error", nested.get("error") if isinstance(nested, dict) else None)
-    if isinstance(error, str):
-        description = data.get("error_description")
-        return error, description if isinstance(description, str) else None
-    if isinstance(error, dict):
-        code = next(
-            (error[key] for key in ("code", "error_code", "error", "type")
-             if isinstance(error.get(key), str)),
-            None,
+        data = None
+    if not isinstance(data, dict):
+        raise AndroidLoginError(
+            f"Unexpected login response from Amazon (HTTP {response.status_code})."
         )
-        message = error.get("message")
-        return code, message
-    return None, None
+    return data
 
 
-def _describe(response: httpx.Response) -> str:
-    code, message = _amazon_error(response)
-    parts = (f"HTTP {response.status_code}", code, message)
-    return " ".join(" ".join(part for part in parts if part).split())
+def _error_code(data: dict[str, Any]) -> str | None:
+    nested = data.get("response")
+    error = data.get("error")
+    if error is None and isinstance(nested, dict):
+        error = nested.get("error")
+    if isinstance(error, dict):
+        for key in ("code", "error_code", "error", "type"):
+            if isinstance(error.get(key), str):
+                return error[key]
+    return error if isinstance(error, str) else None
 
 
-def _positive_number(value: Any, field: str) -> float:
+def _seconds(data: dict[str, Any], field: str) -> float:
+    value = data.get(field)
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         number = math.nan
     if isinstance(value, bool) or not math.isfinite(number) or number <= 0:
-        raise AndroidLoginError(f"Amazon's response has an invalid {field}.")
+        raise AndroidLoginError(f"Amazon returned an invalid {field}.")
     return number
 
 
-def _retry_delay(response: httpx.Response | None, interval: float, failures: int) -> float:
-    delay = min(60.0, interval * 2.0 ** min(failures, 4))
-    if response is not None:
+def _retry_delay(delay: float, response: httpx.Response | None) -> float:
+    try:
+        retry_after = float(response.headers.get("Retry-After", "0")) if response else 0
+    except ValueError:
+        retry_after = 0
+    return max(min(60, 2 * delay), retry_after if math.isfinite(retry_after) else 0)
+
+
+def _poll(
+    client: httpx.Client, body: dict[str, Any], interval: float, deadline: float
+) -> dict[str, Any]:
+    """Wait for confirmation, respecting both the polling interval and expiry."""
+    delay = interval
+    while True:
+        time.sleep(max(0, min(delay, deadline - time.monotonic())))
+        if time.monotonic() >= deadline:
+            raise AndroidLoginError("The device code expired. Start the login again.")
+
         try:
-            retry_after = float(response.headers.get("retry-after", "0"))
-        except ValueError:
-            retry_after = 0.0
-        if math.isfinite(retry_after):
-            delay = max(delay, retry_after)
-    return max(interval, delay)
+            response = client.post("register", json=body)
+        except httpx.TransportError:
+            delay = max(interval, _retry_delay(delay, None))
+            say(f"Network error during login. Retrying in {delay:g} seconds.")
+            continue
+        if response.status_code == 429 or response.is_server_error:
+            delay = max(interval, _retry_delay(delay, response))
+            continue
 
-
-def build_device_serial() -> str:
-    # 40 ASCII letters+digits: 32-char UUID serials are refused ADRM licenses
-    # with AYCL/CustomerThrottled (mkb79/Audible#909).
-    alphabet = string.ascii_letters + string.digits
-    return "".join(secrets.choice(alphabet) for _ in range(40))
-
-
-def _post(url: str, body: dict[str, Any], headers: dict[str, str]) -> httpx.Response:
-    with httpx.Client(timeout=TIMEOUT) as client:
-        return client.post(url, json=body, headers=headers)
-
-
-def device_code_registration(
-    locale: Locale,
-    serial: str,
-    say,
-    poll_until_confirmed: bool = True,
-) -> httpx.Response:
-    """Create a code pair, show the code and poll until the device is registered.
-
-    With ``poll_until_confirmed=False`` only the code pair is created and the
-    function returns the polling *state* instead of a response (used by tests
-    and by callers that want to drive the polling themselves).
-    """
-    domain = locale.domain
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": USER_AGENT,
-        "x-amzn-identity-auth-domain": f"api.amazon.{domain}",
-    }
-    response = _post(
-        f"https://api.amazon.{domain}/auth/create/codepair",
-        {
-            "code_data": {"device_serial": serial, "device_type": DEVICE_TYPE, "domain": "Device"},
-            "code_properties": {"code_duration": "600", "code_length": "5"},
-        },
-        headers,
-    )
-    if response.status_code != 200 or _amazon_error(response)[0] is not None:
+        data = _response_data(response)
+        # Amazon uses this specific 401 while waiting for the browser.
+        if (
+            response.status_code == 401
+            and (_error_code(data) or "").lower() == "unauthorized"
+        ):
+            delay = interval
+            continue
+        nested = data.get("response")
+        if response.status_code == 200 and isinstance(nested, dict):
+            success = nested.get("success")
+            if isinstance(success, dict):
+                return success
         raise AndroidLoginError(
-            f"Amazon refused to create a device code ({_describe(response)})."
+            f"Amazon rejected the device code (HTTP {response.status_code})."
         )
-    data = _json_object(response)
-    public_code, private_code = data.get("public_code"), data.get("private_code")
-    if not (isinstance(public_code, str) and public_code) or not (
-        isinstance(private_code, str) and private_code
-    ):
+
+
+def _register(client: httpx.Client, domain: str, serial: str) -> dict[str, Any]:
+    try:
+        response = client.post(
+            "create/codepair",
+            json={
+                "code_data": {
+                    "device_serial": serial,
+                    "device_type": DEVICE_TYPE,
+                    "domain": "Device",
+                },
+                "code_properties": {"code_duration": "600", "code_length": "5"},
+            },
+        )
+    except httpx.RequestError as exc:
+        raise AndroidLoginError(
+            "Could not reach Amazon to request a device code."
+        ) from exc
+
+    data = _response_data(response)
+    if response.status_code != 200 or _error_code(data):
+        raise AndroidLoginError(
+            f"Amazon refused to create a device code (HTTP {response.status_code})."
+        )
+    pair = {key: data.get(key) for key in ("public_code", "private_code")}
+    if not all(isinstance(code, str) and code.strip() for code in pair.values()):
         raise AndroidLoginError("Amazon's response lacks the device code.")
 
-    started = time.monotonic()
-    expires_at = started + _positive_number(data.get("expires_in"), "expires_in")
-    interval = max(
-        1.0,
-        _positive_number(data.get("polling_interval_in_seconds"), "polling_interval_in_seconds"),
-    )
+    expires_in = _seconds(data, "expires_in")
+    deadline = time.monotonic() + expires_in
+    interval = max(1, _seconds(data, "polling_interval_in_seconds"))
     body = {
         "requested_token_type": CODE_PAIR_TOKEN_TYPES,
         "cookies": {"website_cookies": [], "domain": f".amazon.{domain}"},
         "registration_data": {**REGISTRATION_DATA, "device_serial": serial},
-        "auth_data": {
-            "code_pair": {"public_code": public_code, "private_code": private_code},
-            "use_global_authentication": "true",
-        },
+        "auth_data": {"code_pair": pair, "use_global_authentication": "true"},
         "requested_extensions": ["device_info", "customer_info"],
     }
-    minutes = max(1, round((expires_at - time.monotonic()) / 60))
-    say()
-    say("Open the following URL in a browser signed in to your Audible account,", bold=True)
-    say(f"then enter this code to register the device:    {public_code}", bold=True)
-    say(f"    https://www.amazon.{domain}/code")
-    say(f"The code is valid for about {minutes} minutes. Waiting for confirmation ...")
-    if not poll_until_confirmed:
-        return {"url": f"https://api.amazon.{domain}/auth/register", "body": body,
-                "headers": headers, "expires_at": expires_at, "interval": interval}
-
-    delay, failures = interval, 0
-    while True:
-        time.sleep(max(0.0, min(delay, expires_at - time.monotonic())))
-        if time.monotonic() >= expires_at:
-            raise AndroidLoginError("The device code expired before it was confirmed.")
-        try:
-            response = _post(f"https://api.amazon.{domain}/auth/register", body, headers)
-        except httpx.RequestError as exc:
-            say(f"Network error, trying again: {exc}")
-            failures += 1
-            delay = _retry_delay(None, interval, failures)
-            continue
-        if response.status_code == 429 or 500 <= response.status_code <= 599:
-            failures += 1
-            delay = _retry_delay(response, interval, failures)
-            continue
-        nested = _json_object(response).get("response")
-        if response.status_code == 200 and isinstance(nested, dict) and "success" in nested:
-            return response
-        code = _amazon_error(response)[0]
-        # 401 "unauthorized" is the normal "not confirmed yet" answer
-        if response.status_code == 401 and code is not None and code.lower() == "unauthorized":
-            delay, failures = interval, 0
-            continue
-        raise AndroidLoginError(f"Amazon rejected the device code ({_describe(response)}).")
+    say(f"Open https://www.amazon.{domain}/code in your browser.")
+    say(f"Enter the code {pair['public_code']} to register the device.", bold=True)
+    say(f"Waiting for confirmation. The code expires in {expires_in:g} seconds.")
+    return _poll(client, body, interval, deadline)
 
 
-def normalize_private_key(value: str) -> str:
-    """Return the device private key as PEM.
-
-    Android registrations return PKCS#8 DER as bare base64 without PEM framing;
-    wrapping that base64 in a ``PRIVATE KEY`` envelope is the PEM form, which
-    ``audible``'s crypto providers accept.
-    """
+def _private_key(value: str) -> str:
+    """Accept PEM or the bare base64 PKCS#8 returned by device registration."""
     key = value.replace("\\n", "\n").replace("\r\n", "\n").strip()
     if key.startswith("-----BEGIN "):
-        return key + "\n"
+        pem = key + "\n"
+    else:
+        lines = [key[i : i + 64] for i in range(0, len(key), 64)]
+        pem = (
+            "-----BEGIN PRIVATE KEY-----\n"
+            + "\n".join(lines)
+            + "\n-----END PRIVATE KEY-----\n"
+        )
+
+    # Authenticator checks the envelope, but only parses the key at first use.
+    # Ask the selected provider now, while we can still report a login error.
     try:
-        base64.b64decode(key, validate=True)
-    except (ValueError, TypeError) as exc:
+        get_crypto_providers().rsa.load_private_key(pem)
+    except Exception as exc:
         raise AndroidLoginError(
-            "Amazon returned an unsupported device private-key format."
+            "Amazon returned an invalid device private key."
         ) from exc
-    lines = [key[i:i + 64] for i in range(0, len(key), 64)]
-    return "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
+    return pem
 
 
-def registration_credentials(response: httpx.Response, serial: str) -> dict[str, Any]:
-    nested = _json_object(response).get("response")
-    success = nested.get("success") if isinstance(nested, dict) else None
-    if response.status_code != 200 or not isinstance(success, dict):
-        raise AndroidLoginError(f"The registration was refused ({_describe(response)}).")
+def _authenticator(
+    success: dict[str, Any], serial: str, locale: Locale
+) -> Authenticator:
+    extensions = success.get("extensions")
+    if not isinstance(extensions, dict):
+        extensions = {}
+    device = extensions.get("device_info")
+    if not isinstance(device, dict):
+        device = None
+    elif any(
+        device.get(field) and device[field] != serial
+        for field in ("device_serial_number", "device_serial")
+    ):
+        raise AndroidLoginError("The registration belongs to another device.")
+
     try:
         tokens = success["tokens"]
-        bearer, mac_dms = tokens["bearer"], tokens["mac_dms"]
+        bearer, signing = tokens["bearer"], tokens["mac_dms"]
         credentials = {
             "access_token": bearer["access_token"],
             "refresh_token": bearer["refresh_token"],
-            "adp_token": mac_dms["adp_token"],
-            "device_private_key": normalize_private_key(mac_dms["device_private_key"]),
+            "adp_token": signing["adp_token"],
+            "device_private_key": signing["device_private_key"],
         }
-        lifetime = _positive_number(bearer["expires_in"], "expires_in")
-    except (KeyError, TypeError) as exc:
-        raise AndroidLoginError("The registration response lacks credentials.") from exc
-    if not all(isinstance(value, str) and value for value in credentials.values()):
-        raise AndroidLoginError("The registration response lacks credentials.")
-
-    extensions = success.get("extensions")
-    extensions = extensions if isinstance(extensions, dict) else {}
-    device_info = extensions.get("device_info")
-    if isinstance(device_info, dict):
-        returned_serial = device_info.get(
-            "device_serial_number", device_info.get("device_serial")
+        if not all(isinstance(v, str) and v.strip() for v in credentials.values()):
+            raise AndroidLoginError("The registration response lacks credentials.")
+        cookies = {
+            c["Name"]: c["Value"].replace('"', "")
+            for c in tokens.get("website_cookies") or []
+            if isinstance(c, dict)
+            and isinstance(c.get("Name"), str)
+            and isinstance(c.get("Value"), str)
+        }
+        credentials["device_private_key"] = _private_key(
+            credentials["device_private_key"]
         )
-        if returned_serial and returned_serial != serial:
-            raise AndroidLoginError("The registration belongs to another device.")
-    website_cookies = {
-        cookie["Name"]: str(cookie["Value"]).replace('"', "")
-        for cookie in tokens.get("website_cookies") or []
-        if isinstance(cookie, dict) and "Name" in cookie and "Value" in cookie
-    }
-    return {
-        **credentials,
-        "expires": time.time() + lifetime,
-        "website_cookies": website_cookies or None,
-        "store_authentication_cookie": tokens.get("store_authentication_cookie"),
-        "device_info": device_info,
-        "customer_info": extensions.get("customer_info"),
-    }
+        return Authenticator.from_dict(
+            {
+                **credentials,
+                "expires": time.time() + _seconds(bearer, "expires_in"),
+                "website_cookies": cookies or None,
+                "store_authentication_cookie": tokens.get(
+                    "store_authentication_cookie"
+                ),
+                "device_info": device,
+                "customer_info": extensions.get("customer_info"),
+            },
+            locale=locale,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AndroidLoginError(
+            "Amazon returned incomplete or invalid credentials."
+        ) from exc
 
 
-def android_login(locale: str | Locale, say=print) -> Authenticator:
-    """Register an Android-profile device with the device-code login and return an Authenticator."""
+def android_login(locale: str | Locale) -> Authenticator:
+    """Register a device and hand the credentials to the Audible library."""
     locale = locale if isinstance(locale, Locale) else Locale(locale)
-    serial = build_device_serial()
-    response = device_code_registration(locale, serial, say)
-    credentials = registration_credentials(response, serial)
-    auth = Authenticator.from_dict(credentials, locale=locale)
-    say("Login succeeded, the Android device is registered.")
-    return auth
+    serial = "".join(
+        secrets.choice(string.ascii_letters + string.digits) for _ in range(40)
+    )
+    host = f"api.amazon.{locale.domain}"
+    with httpx.Client(
+        base_url=f"https://{host}/auth/",
+        headers={
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+            "x-amzn-identity-auth-domain": host,
+        },
+        timeout=TIMEOUT,
+    ) as client:
+        success = _register(client, locale.domain, serial)
+    return _authenticator(success, serial, locale)

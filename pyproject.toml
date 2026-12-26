@@ -23,7 +23,8 @@ classifiers = [
 ]
 dependencies = [
     "aiofiles>=25.1.0",
-    "audible>=0.11.0",
+    # Device-code registrations can return PKCS#8 signing keys.
+    "audible>=0.13.1",
     "click>=8.4.2",
     "colorama>=0.4.6; platform_system=='Windows'",
     "httpx>=0.27.2,<0.29",
@@ -44,13 +45,13 @@ documentation = "https://audible-cli.readthedocs.io/"
 
 [project.optional-dependencies]
 cryptography = [
-    "audible[cryptography]>=0.11.0",
+    "audible[cryptography]>=0.13.1",
 ]
 # For platforms cryptography publishes no wheel for, currently Windows on
 # arm64. Same job, different implementation, both faster than the pure
 # Python fallback.
 pycryptodome = [
-    "audible[pycryptodome]>=0.11.0",
+    "audible[pycryptodome]>=0.13.1",
 ]
 
 [project.urls]
@@ -62,8 +63,11 @@ audible-quickstart = "audible_cli:quickstart"
 
 [dependency-groups]
 dev = [
+    # Generate disposable registration keys in tests with the pure Python stack.
+    "pyasn1>=0.6.1",
     "pyinstaller",
     "pytest>=8.4.2",
+    "rsa>=4.9.1",
     # Pinned: the enabled rule families pull in new stable rules on an
     # upgrade, which would turn the gate red without a code change
     "ruff==0.16.4"
