@@ -168,12 +168,12 @@ def check_if_auth_file_not_exists(session, ctx, param, value):
 @click.option(
     "--audible-username", "-au",
     help="The audible username to authenticate. Asked for unless "
-         "--external-login says a browser will do it.",
+         "--external-login or --android says a browser will do it.",
 )
 @click.option(
     "--audible-password", "-ap",
     help="The password for the audible user. Asked for unless "
-         "--external-login says a browser will do it.",
+         "--external-login or --android says a browser will do it.",
 )
 @click.option(
     "--country-code", "-cc",
@@ -192,16 +192,25 @@ def check_if_auth_file_not_exists(session, ctx, param, value):
     is_flag=True,
     help="Using a pre-amazon Audible account to login."
 )
+@click.option(
+    "--android",
+    is_flag=True,
+    help="Register an Android device (the Audible for Android app profile) with "
+         "the device-code login: confirm a short code at amazon.<domain>/code "
+         "in a browser. iPhone registrations, which the other login methods "
+         "create, have been refused licenses since October 2026 and cannot "
+         "obtain Widevine licenses for spatial audio."
+)
 @pass_session
 def add_auth_file(
         session, auth_file, password, audible_username,
-        audible_password, country_code, external_login, with_username
+        audible_password, country_code, external_login, with_username, android
 ):
     """Register a new device and add an auth file to config dir."""
-    # `--external-login` hands the login to a browser, which asks for
-    # itself. The two values below never reach it, so asking for them
-    # here would be asking for something to throw away.
-    if not external_login:
+    # `--external-login` and `--android` hand the login to a browser, which
+    # asks for itself. The two values below never reach it, so asking for
+    # them here would be asking for something to throw away.
+    if not external_login and not android:
         if audible_username is None:
             audible_username = ask("Please enter the audible username")
 
@@ -219,7 +228,8 @@ def add_auth_file(
         country_code=country_code,
         file_password=password or None,
         external_login=external_login,
-        with_username=with_username
+        with_username=with_username,
+        android=android
     )
 
 

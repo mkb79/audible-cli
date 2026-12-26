@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import pathlib
+import re
+import secrets
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
 import httpx
+
 
 PLAYER_UA = (
     "com.audible.playersdk.player/3.79.0 (Linux;Android 11) AndroidXMedia3/1.3.0"
@@ -31,8 +34,6 @@ SPATIAL_LICENSE_REQUEST = {
 
 async def request_spatial_license(client, asin: str) -> dict:
     """Return the ``content_license`` for the spatial rendition of ``asin``."""
-    import secrets
-
     headers = {
         "X-Amzn-RequestId": secrets.token_hex(20).upper(),
         "X-ADP-SW": "37801821",
@@ -70,8 +71,6 @@ class Manifest:
 
 def _duration(text: str) -> float:
     # ISO 8601 duration, e.g. PT53M52.672S
-    import re
-
     m = re.fullmatch(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?", text)
     if not m:
         raise ValueError(f"bad MPD duration {text!r}")
@@ -83,7 +82,9 @@ def fetch_manifest(url: str, client: httpx.Client | None = None) -> Manifest:
     client = client or httpx.Client(timeout=60, follow_redirects=True)
     response = client.get(url, headers={"User-Agent": PLAYER_UA})
     response.raise_for_status()
-    root = ET.fromstring(response.text)
+    # The manifest is Audible's own response to an authenticated license URL,
+    # not user-supplied input.
+    root = ET.fromstring(response.text)  # noqa: S314
     pssh_nodes = [
         n.text.strip()
         for n in root.iter(f"{CENC_NS}pssh")

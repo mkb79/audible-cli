@@ -26,6 +26,7 @@ from audible.exceptions import (
 from audible.login import playwright_external_login_url_callback
 from PIL import Image
 
+from ._android_login import android_login
 from ._dialog import ask, confirm, say
 from .constants import DEFAULT_AUTH_FILE_ENCRYPTION
 from .progress import progress_disabled, take_progressbar
@@ -249,7 +250,8 @@ def build_auth_file(
         country_code: str,
         file_password: str | None = None,
         external_login: bool = False,
-        with_username: bool = False
+        with_username: bool = False,
+        android: bool = False
 ) -> None:
     say()
     say("Login with amazon to your audible account now.", bold=True)
@@ -264,7 +266,11 @@ def build_auth_file(
             encryption=DEFAULT_AUTH_FILE_ENCRYPTION
         )
 
-    if external_login:
+    if android:
+        # Android app profile + device-code login: the browser confirms a
+        # short code, so neither username nor password are used here.
+        auth = android_login(locale=country_code, say=say)
+    elif external_login:
         auth = Authenticator.from_login_external(
             locale=country_code,
             with_username=with_username,

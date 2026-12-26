@@ -114,18 +114,30 @@ an authentication to the audible server is necessary to register a new device.
             confirmation_prompt=True, hide_input=True)
 
     say()
-    d["external_login"] = confirm(
-        "Do you want to login with external browser?",
-        default=False)
+    d["android"] = confirm(
+        "Register an Android device with the device-code login?\n"
+        "You confirm a short code at amazon.<domain>/code in your browser. "
+        "Recommended: iPhone registrations have been refused\n"
+        "licenses since October 2026 and cannot fetch spatial audio.",
+        default=True)
+
+    d["external_login"] = False
+    d["with_username"] = False
     d["audible_username"] = None
     d["audible_password"] = None
 
-    say()
-    d["with_username"] = confirm(
-        "Do you want to login with a pre-amazon Audible account?",
-        default=False)
+    if not d["android"]:
+        say()
+        d["external_login"] = confirm(
+            "Do you want to login with external browser?",
+            default=False)
 
-    if not d["external_login"]:
+        say()
+        d["with_username"] = confirm(
+            "Do you want to login with a pre-amazon Audible account?",
+            default=False)
+
+    if not d["external_login"] and not d["android"]:
         d["audible_username"] = ask("Please enter your amazon username")
         d["audible_password"] = ask(
             "Please enter your amazon password",
@@ -161,7 +173,8 @@ def cli(session):
             country_code=d.get("country_code"),
             file_password=d.get("auth_file_password"),
             external_login=d.get("external_login"),
-            with_username=d.get("with_username")
+            with_username=d.get("with_username"),
+            android=d.get("android", False)
         )
 
     config.add_profile(

@@ -11,6 +11,7 @@ from .dash import Manifest, fetch_manifest, request_spatial_license
 from .device import L1Device, L1DeviceError
 from .mp4 import CencMp4, parse_cenc_mp4, remux_clear
 
+
 __all__ = [
     "CencMp4",
     "L1Device",

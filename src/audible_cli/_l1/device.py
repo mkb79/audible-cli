@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import pathlib
 import socket
 import subprocess
 import time
 from collections.abc import Callable
 
+
 JAR = pathlib.Path(__file__).with_name("audible-l1.jar")
 REMOTE_JAR = "/data/local/tmp/audible-l1.jar"
 REMOTE_DIR = "/data/local/tmp/audible_l1"
 SOCKET_NAME = "audible_l1_oracle"
+logger = logging.getLogger("audible_cli._l1.device")
 MAIN_CLASS = "audible.l1oracle.Main"
 
 
@@ -37,7 +40,7 @@ class L1Device:
 
     # -- adb plumbing -----------------------------------------------------
     def _only_device(self) -> str:
-        out = subprocess.run(
+        out = subprocess.run(  # noqa: S603 (fixed argv, no shell)
             [self.adb, "devices"], capture_output=True, text=True, check=True
         ).stdout
         devices = [
@@ -54,7 +57,7 @@ class L1Device:
 
     def run(self, *args: str, check: bool = True, binary: bool = False) -> bytes | str:
         cmd = [self.adb, "-s", self.serial, *args]
-        proc = subprocess.run(cmd, capture_output=True)
+        proc = subprocess.run(cmd, capture_output=True, check=False)  # noqa: S603 (fixed argv, no shell)
         if check and proc.returncode != 0:
             raise L1DeviceError(
                 f"{' '.join(args)} failed: {proc.stderr.decode(errors='replace').strip()}"
@@ -79,7 +82,7 @@ class L1Device:
         remote_size = self.shell(f"stat -c %s {REMOTE_JAR} 2>/dev/null || echo 0").strip()
         if remote_size != str(JAR.stat().st_size):
             self.push(JAR, REMOTE_JAR)
-        self._proc = subprocess.Popen(
+        self._proc = subprocess.Popen(  # noqa: S603 (fixed argv, no shell)
             [self.adb, "-s", self.serial, "shell",
              f"CLASSPATH={REMOTE_JAR} app_process /system/bin {MAIN_CLASS}"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -108,14 +111,14 @@ class L1Device:
         try:
             if self._file is not None:
                 self.call("quit")
-        except Exception:
-            pass
+        except Exception as e:  # the helper may already be gone; closing is best effort
+            logger.debug("quit failed: %s", e)
         for closer in (self._file, self._sock):
             try:
                 if closer is not None:
                     closer.close()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("close failed: %s", e)
         if self._proc is not None:
             try:
                 self._proc.wait(timeout=3)
@@ -123,10 +126,10 @@ class L1Device:
                 self._proc.kill()
         try:
             self.run("forward", "--remove", f"tcp:{self.port}")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("removing forward failed: %s", e)
 
-    def __enter__(self) -> "L1Device":
+    def __enter__(self) -> L1Device:
         self.start()
         return self
 

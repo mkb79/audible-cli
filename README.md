@@ -150,6 +150,26 @@ There are also builds on a 24.04 base ([x86_64](https://github.com/mkb79/audible
 
 ---
 
+### Logging in as an Android device (recommended)
+
+The classic logins register your account's device with the **iPhone** app
+profile. Since October 2026 Audible refuses license requests from
+iPhone-registered devices across whole libraries (`CustomerThrottled`), and
+Widevine licenses for spatial audio are only issued to Android registrations.
+Register an Android device instead with the device-code login:
+
+```shell
+audible manage auth-file add --auth-file android.json --country-code us --android
+```
+
+The command prints a short code; open `https://www.amazon.<domain>/code` in a
+browser signed in to your Audible account and enter it. No password is typed
+into the terminal. The resulting auth file is used like any other
+(`audible manage profile add ...`). `audible quickstart` offers the same
+login as its first question.
+
+---
+
 ## 📚 Common use cases
 
 | Goal | Command |

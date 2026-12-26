@@ -61,7 +61,7 @@ class CencMp4:
         """True if every IV increments by exactly size/16 blocks (one AES-CTR stream)."""
         step = self.frame_size // 16
         return all(
-            b.iv - a.iv == step for a, b in zip(self.samples, self.samples[1:])
+            b.iv - a.iv == step for a, b in zip(self.samples, self.samples[1:], strict=False)
         )
 
     def runs(self) -> list[list[int]]:
@@ -69,7 +69,7 @@ class CencMp4:
         size = self.frame_size
         runs: list[list[int]] = []
         start, count = self.samples[0].offset, 1
-        for a, b in zip(self.samples, self.samples[1:]):
+        for a, b in zip(self.samples, self.samples[1:], strict=False):
             if a.offset + size == b.offset:
                 count += 1
             else:
@@ -79,7 +79,7 @@ class CencMp4:
         return runs
 
 
-def parse_cenc_mp4(data: bytes) -> CencMp4:
+def parse_cenc_mp4(data: bytes) -> CencMp4:  # noqa: C901 (a box parser is branchy by nature)
     key_id = iv_size = None
     for _, body, _ in _find(data, b"moov/trak/mdia/minf/stbl/stsd"):
         count = struct.unpack_from(">I", data, body + 4)[0]
@@ -195,7 +195,7 @@ def _rebuild_stsd(body: bytes) -> bytes:
         if typ in (b"enca", b"encv"):
             # AudioSampleEntry v0 header is 28 bytes; children (dec3, sinf) follow
             fixed, rest = entry[:28], bytearray()
-            for ct, cstart, cbody, cend in _boxes(entry, 28, len(entry)):
+            for ct, cstart, _cbody, cend in _boxes(entry, 28, len(entry)):
                 if ct != b"sinf":
                     rest += entry[cstart:cend]
             entry = fixed + rest

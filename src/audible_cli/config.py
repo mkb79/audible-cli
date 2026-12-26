@@ -1,3 +1,4 @@
+import copy
 import logging
 import os
 import pathlib
@@ -47,7 +48,10 @@ class ConfigFile:
             file_exists: bool = True
     ) -> None:
         filename = pathlib.Path(filename).resolve()
-        config_data = DEFAULT_CONFIG_DATA.copy()
+        # Deep copy: the defaults hold nested dicts ("APP", "profile"), and a
+        # shallow copy would let every ConfigFile built afterwards in the same
+        # process see the profiles added to an earlier one.
+        config_data = copy.deepcopy(DEFAULT_CONFIG_DATA)
         file_data = {}
 
         if file_exists:

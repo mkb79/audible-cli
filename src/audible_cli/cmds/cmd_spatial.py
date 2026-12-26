@@ -19,7 +19,6 @@ import shutil
 import tempfile
 
 import click
-from tqdm import tqdm
 
 from .._l1 import (
     L1Device,
@@ -32,6 +31,7 @@ from .._l1 import (
 from .._l1.dash import download_media
 from ..decorators import pass_client
 from ..models import Library
+from ..progress import docked_progress, take_progressbar
 
 
 logger = logging.getLogger("audible_cli.cmds.cmd_spatial")
@@ -60,9 +60,11 @@ REMOTE_DIR = "/data/local/tmp/audible_l1"
 @click.option("--keep-encrypted", is_flag=True, help="Keep the downloaded encrypted media next to the output.")
 @click.option("--overwrite", is_flag=True, help="Overwrite existing output files.")
 @click.option("--check-device", is_flag=True, help="Only connect to the device and report its Widevine status.")
+@click.option("--no-progress", is_flag=True, help="Do not show progress bars.")
 @pass_client
-async def cli(client, asins, serial, output_dir, archive_all, chunk_frames, raw_only,
-              keep_encrypted, overwrite, check_device):
+async def cli(  # noqa: PLR0917 (click callback)
+        client, asins, serial, output_dir, archive_all, chunk_frames, raw_only,
+        keep_encrypted, overwrite, check_device, no_progress):
     """Archive spatial audio titles by decrypting on a Widevine L1 Android device.
 
     The phone needs genuine Widevine L1 that the license server accepts, USB
@@ -74,6 +76,7 @@ async def cli(client, asins, serial, output_dir, archive_all, chunk_frames, raw_
         health = device.start()
     except L1DeviceError as e:
         raise click.ClickException(str(e)) from e
+    show_progress = not no_progress
     try:
         click.echo(
             f"Device {device.serial}: Widevine {health.get('securityLevel')} "
@@ -96,8 +99,9 @@ async def cli(client, asins, serial, output_dir, archive_all, chunk_frames, raw_
         failures = 0
         for asin in asins:
             try:
-                await archive_title(client, device, asin, output_dir, chunk_frames, raw_only,
-                                    keep_encrypted, overwrite)
+                with docked_progress(1, enabled=show_progress):
+                    await archive_title(client, device, asin, output_dir, chunk_frames, raw_only,
+                                        keep_encrypted, overwrite)
             except NotSpatial as e:
                 click.echo(f"[{asin}] {e}")
             except Exception as e:  # keep going with the rest of the library
@@ -114,8 +118,10 @@ class NotSpatial(Exception):
     """The title has no Widevine DASH (spatial) rendition."""
 
 
-async def archive_title(client, device, asin, output_dir, chunk_frames, raw_only,
-                        keep_encrypted, overwrite) -> None:
+async def archive_title(  # noqa: PLR0917
+        client, device, asin, output_dir, chunk_frames, raw_only,
+        keep_encrypted, overwrite) -> None:
+    """Archive one title. Runs inside a one-row ``docked_progress`` block."""
     library = await Library.from_api(client, asins=asin)
     item = next((i for i in library if i.asin == asin), None)
     title = item.full_title if item else asin
@@ -141,11 +147,19 @@ async def archive_title(client, device, asin, output_dir, chunk_frames, raw_only
     with tempfile.TemporaryDirectory(prefix="audible-spatial-") as tmp_name:
         tmp = pathlib.Path(tmp_name)
         encrypted = tmp / "encrypted.mp4"
-        with tqdm(unit="B", unit_scale=True, desc=f"{asin} download") as bar:
-            size = download_media(
-                manifest.media_url, encrypted,
-                progress=lambda done, total: (bar.update(done - bar.n), setattr(bar, "total", total)),
-            )
+        bar = take_progressbar(encrypted, 0)
+        shown = [0]
+
+        def downloaded(done: int, total: int) -> None:
+            if bar is not None and total and not bar._total:
+                bar._total = total
+            if bar is not None:
+                bar.update(done - shown[0])
+            shown[0] = done
+
+        size = download_media(manifest.media_url, encrypted, progress=downloaded)
+        if bar is not None:
+            bar.close()
         data = encrypted.read_bytes()
         mp4 = parse_cenc_mp4(data)
         if not mp4.continuous_counter():
@@ -173,16 +187,27 @@ async def archive_title(client, device, asin, output_dir, chunk_frames, raw_only
 
         remote_in = f"{REMOTE_DIR}/{asin}.mp4"
         remote_out = f"{REMOTE_DIR}/{asin}.ec3"
+        click.echo(f"[{asin}] pushing {size / 1e6:.0f} MB to the device")
         device.push(encrypted, remote_in)
-        bar = tqdm(total=frames, unit="frame", desc=f"{asin} decrypt")
+        bar = take_progressbar(encrypted, frames)
+        shown = [0]
+
+        def decrypted(event: dict) -> None:
+            if bar is not None:
+                bar.update(event["frames"] - shown[0])
+            shown[0] = event["frames"]
+
         result = device.call(
             "decrypt", path=remote_in, output=remote_out, keyId=mp4.key_id,
             iv0=f"{mp4.samples[0].iv:032x}", frameSize=frame_size, chunkFrames=chunk_frames,
             frameCount=frames, startFrame=0, runs=mp4.runs(),
-            on_event=lambda ev: bar.update(ev["frames"] - bar.n),
+            on_event=decrypted,
         )
-        bar.close()
+        if bar is not None:
+            bar.update(frames - shown[0])
+            bar.close()
         plain_file = tmp / "plain.ec3"
+        click.echo(f"[{asin}] pulling the decrypted stream")
         device.pull(remote_out, plain_file)
         device.shell(f"rm -f {remote_in} {remote_out}")
         if result["syncBad"] or result["errors"]:
@@ -219,7 +244,7 @@ async def archive_title(client, device, asin, output_dir, chunk_frames, raw_only
             "frame_size": frame_size,
             "frames": frames,
             "kid": mp4.key_id,
-            "md5_ec3": hashlib.md5(plain).hexdigest(),
+            "md5_ec3": hashlib.md5(plain, usedforsecurity=False).hexdigest(),
             "output": output.name,
             "chapters": chapters,
         }, indent=2))
