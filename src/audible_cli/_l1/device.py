@@ -79,19 +79,30 @@ class L1Device:
         if not JAR.is_file():
             raise L1DeviceError(f"helper jar missing: {JAR}")
         self.shell(f"mkdir -p {REMOTE_DIR}")
-        remote_size = self.shell(f"stat -c %s {REMOTE_JAR} 2>/dev/null || echo 0").strip()
+        remote_size = self.shell(
+            f"stat -c %s {REMOTE_JAR} 2>/dev/null || echo 0"
+        ).strip()
         if remote_size != str(JAR.stat().st_size):
             self.push(JAR, REMOTE_JAR)
         self._proc = subprocess.Popen(  # noqa: S603 (fixed argv, no shell)
-            [self.adb, "-s", self.serial, "shell",
-             f"CLASSPATH={REMOTE_JAR} app_process /system/bin {MAIN_CLASS}"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            [
+                self.adb,
+                "-s",
+                self.serial,
+                "shell",
+                f"CLASSPATH={REMOTE_JAR} app_process /system/bin {MAIN_CLASS}",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         # adb accepts the local TCP connection before the device side is
         # ready, so wait until the helper's abstract socket actually exists.
         deadline = time.monotonic() + 20
         while True:
-            listening = self.shell(f"grep -c '@{SOCKET_NAME}' /proc/net/unix || true").strip()
+            listening = self.shell(
+                f"grep -c '@{SOCKET_NAME}' /proc/net/unix || true"
+            ).strip()
             if listening not in ("", "0"):
                 break
             if self._proc.poll() is not None:
@@ -147,7 +158,11 @@ class L1Device:
         while True:
             line = self._file.readline()
             if not line:
-                err = self._proc.stderr.read().decode(errors="replace") if self._proc else ""
+                err = (
+                    self._proc.stderr.read().decode(errors="replace")
+                    if self._proc
+                    else ""
+                )
                 raise L1DeviceError(f"helper closed the connection: {err[-500:]}")
             message = json.loads(line)
             if "event" in message:

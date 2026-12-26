@@ -43,7 +43,9 @@ async def request_spatial_license(client, asin: str) -> dict:
         "device_idiom": "phone",
     }
     response = await client.post(
-        f"content/{asin}/licenserequest", body=dict(SPATIAL_LICENSE_REQUEST), headers=headers
+        f"content/{asin}/licenserequest",
+        body=dict(SPATIAL_LICENSE_REQUEST),
+        headers=headers,
     )
     content_license = response["content_license"]
     if content_license.get("status_code") != "Granted":
@@ -54,7 +56,9 @@ async def request_spatial_license(client, asin: str) -> dict:
     if content_license.get("drm_type") != "Widevine":
         raise RuntimeError(f"unexpected drm_type {content_license.get('drm_type')}")
     if not content_license.get("license_response", "").startswith("http"):
-        raise RuntimeError("license_response is not a DASH manifest URL (non-spatial rendition?)")
+        raise RuntimeError(
+            "license_response is not a DASH manifest URL (non-spatial rendition?)"
+        )
     return content_license
 
 
@@ -86,9 +90,7 @@ def fetch_manifest(url: str, client: httpx.Client | None = None) -> Manifest:
     # not user-supplied input.
     root = ET.fromstring(response.text)  # noqa: S314
     pssh_nodes = [
-        n.text.strip()
-        for n in root.iter(f"{CENC_NS}pssh")
-        if n.text and n.text.strip()
+        n.text.strip() for n in root.iter(f"{CENC_NS}pssh") if n.text and n.text.strip()
     ]
     if not pssh_nodes:
         raise RuntimeError("no PSSH in manifest")
@@ -124,14 +126,21 @@ def download_media(
         with client.stream("GET", url, headers=headers) as response:
             response.raise_for_status()
             content_range = response.headers.get("content-range", "")
-            total = int(content_range.rsplit("/", 1)[1]) if "/" in content_range else int(
-                response.headers.get("content-length", "0"))
+            total = (
+                int(content_range.rsplit("/", 1)[1])
+                if "/" in content_range
+                else int(response.headers.get("content-length", "0"))
+            )
             for chunk in response.iter_bytes(1 << 20):
                 f.write(chunk)
                 done += len(chunk)
                 if progress is not None:
                     progress(done, total)
-            first_end = int(content_range.split("-")[1].split("/")[0]) if "-" in content_range else done - 1
+            first_end = (
+                int(content_range.split("-")[1].split("/")[0])
+                if "-" in content_range
+                else done - 1
+            )
         if first_end + 1 < total:
             request_headers = dict(headers, Range=f"bytes={first_end + 1}-{total - 1}")
             with client.stream("GET", url, headers=request_headers) as response:

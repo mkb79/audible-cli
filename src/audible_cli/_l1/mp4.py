@@ -54,14 +54,17 @@ class CencMp4:
     def frame_size(self) -> int:
         sizes = {s.size for s in self.samples}
         if len(sizes) != 1:
-            raise ValueError(f"variable sample sizes {sorted(sizes)[:5]}, not supported")
+            raise ValueError(
+                f"variable sample sizes {sorted(sizes)[:5]}, not supported"
+            )
         return sizes.pop()
 
     def continuous_counter(self) -> bool:
         """True if every IV increments by exactly size/16 blocks (one AES-CTR stream)."""
         step = self.frame_size // 16
         return all(
-            b.iv - a.iv == step for a, b in zip(self.samples, self.samples[1:], strict=False)
+            b.iv - a.iv == step
+            for a, b in zip(self.samples, self.samples[1:], strict=False)
         )
 
     def runs(self) -> list[list[int]]:
@@ -88,7 +91,9 @@ def parse_cenc_mp4(data: bytes) -> CencMp4:  # noqa: C901 (a box parser is branc
             size, typ = struct.unpack_from(">I4s", data, pos)
             if typ in (b"enca", b"encv"):
                 # AudioSampleEntry v0: 8 (hdr) + 28 bytes of entry fields
-                for _, tenc_body, tenc_end in _find(data, b"sinf/schi/tenc", pos + 36, pos + size):
+                for _, tenc_body, tenc_end in _find(
+                    data, b"sinf/schi/tenc", pos + 36, pos + size
+                ):
                     box = data[tenc_body:tenc_end]
                     # version(1) flags(3) then either 3 or 4 bytes before KID,
                     # depending on whether the packager emitted an extra
@@ -164,7 +169,7 @@ def parse_cenc_mp4(data: bytes) -> CencMp4:  # noqa: C901 (a box parser is branc
         p += 4
         ivs = []
         for _ in range(scount):
-            ivs.append(int.from_bytes(data[p:p + iv_size], "big"))
+            ivs.append(int.from_bytes(data[p : p + iv_size], "big"))
             p += iv_size
         if data[sb]:  # version 1: subsample entries follow each IV
             raise ValueError("senc subsample entries are not supported")
@@ -191,7 +196,7 @@ def _rebuild_stsd(body: bytes) -> bytes:
     pos = 8
     for _ in range(count):
         size, typ = struct.unpack_from(">I4s", body, pos)
-        entry = body[pos + 8:pos + size]
+        entry = body[pos + 8 : pos + size]
         if typ in (b"enca", b"encv"):
             # AudioSampleEntry v0 header is 28 bytes; children (dec3, sinf) follow
             fixed, rest = entry[:28], bytearray()
@@ -210,7 +215,11 @@ def _rebuild_container(body: bytes, path: list[bytes]) -> bytes:
     for typ, _start, bs, be in _boxes(body, 0, len(body)):
         inner = body[bs:be]
         if typ == path[0]:
-            inner = _rebuild_stsd(inner) if len(path) == 1 else _rebuild_container(inner, path[1:])
+            inner = (
+                _rebuild_stsd(inner)
+                if len(path) == 1
+                else _rebuild_container(inner, path[1:])
+            )
         out += _box(typ, inner)
     return bytes(out)
 
@@ -223,7 +232,7 @@ def remux_clear(data: bytes, plain: bytes, frame_size: int) -> bytes:
         size, typ = struct.unpack_from(">I4s", data, pos)
         if size == 1:
             size = struct.unpack_from(">Q", data, pos + 8)[0]
-        body = data[pos + 8:pos + size]
+        body = data[pos + 8 : pos + size]
         if typ == b"moov":
             rebuilt = bytearray()
             for t2, _s2, b2, e2 in _boxes(body, 0, len(body)):
@@ -231,7 +240,9 @@ def remux_clear(data: bytes, plain: bytes, frame_size: int) -> bytes:
                     continue
                 inner = body[b2:e2]
                 if t2 == b"trak":
-                    inner = _rebuild_container(inner, [b"mdia", b"minf", b"stbl", b"stsd"])
+                    inner = _rebuild_container(
+                        inner, [b"mdia", b"minf", b"stbl", b"stsd"]
+                    )
                 rebuilt += _box(t2, inner)
             out += _box(typ, bytes(rebuilt))
         elif typ == b"moof":
@@ -267,13 +278,15 @@ def remux_clear(data: bytes, plain: bytes, frame_size: int) -> bytes:
             out += _box(typ, bytes(rebuilt))
         elif typ == b"mdat":
             if len(body) != pending * frame_size:
-                raise ValueError(f"mdat has {len(body)} bytes, expected {pending * frame_size}")
-            out += _box(typ, plain[ppos:ppos + pending * frame_size])
+                raise ValueError(
+                    f"mdat has {len(body)} bytes, expected {pending * frame_size}"
+                )
+            out += _box(typ, plain[ppos : ppos + pending * frame_size])
             ppos += pending * frame_size
         elif typ in (b"pssh", b"sidx"):
             pass
         else:
-            out += data[pos:pos + size]
+            out += data[pos : pos + size]
         pos += size
     if ppos != len(plain):
         raise ValueError(f"consumed {ppos} of {len(plain)} plaintext bytes")

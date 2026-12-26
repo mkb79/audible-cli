@@ -43,28 +43,63 @@ REMOTE_DIR = "/data/local/tmp/audible_l1"
 @click.command("spatial")
 @click.argument("asins", nargs=-1)
 @click.option(
-    "--device", "-d", "serial", default=None,
-    help="adb serial of the Widevine L1 Android device (default: the only connected device)."
+    "--device",
+    "-d",
+    "serial",
+    default=None,
+    help="adb serial of the Widevine L1 Android device (default: the only connected device).",
 )
 @click.option(
-    "--output-dir", "-o", type=click.Path(file_okay=False, path_type=pathlib.Path),
-    default=pathlib.Path("."), show_default="current directory",
-    help="Where to store the archived files."
+    "--output-dir",
+    "-o",
+    type=click.Path(file_okay=False, path_type=pathlib.Path),
+    default=pathlib.Path("."),
+    show_default="current directory",
+    help="Where to store the archived files.",
 )
-@click.option("--all", "archive_all", is_flag=True, help="Archive every spatial title in the library.")
 @click.option(
-    "--chunk-frames", default=10, show_default=True,
-    help="E-AC-3 frames decrypted per oracle call (bounded by the 32 KiB passthrough buffer)."
+    "--all",
+    "archive_all",
+    is_flag=True,
+    help="Archive every spatial title in the library.",
 )
-@click.option("--raw-only", is_flag=True, help="Keep only the raw .ec3 elementary stream (no remux).")
-@click.option("--keep-encrypted", is_flag=True, help="Keep the downloaded encrypted media next to the output.")
+@click.option(
+    "--chunk-frames",
+    default=10,
+    show_default=True,
+    help="E-AC-3 frames decrypted per oracle call (bounded by the 32 KiB passthrough buffer).",
+)
+@click.option(
+    "--raw-only",
+    is_flag=True,
+    help="Keep only the raw .ec3 elementary stream (no remux).",
+)
+@click.option(
+    "--keep-encrypted",
+    is_flag=True,
+    help="Keep the downloaded encrypted media next to the output.",
+)
 @click.option("--overwrite", is_flag=True, help="Overwrite existing output files.")
-@click.option("--check-device", is_flag=True, help="Only connect to the device and report its Widevine status.")
+@click.option(
+    "--check-device",
+    is_flag=True,
+    help="Only connect to the device and report its Widevine status.",
+)
 @click.option("--no-progress", is_flag=True, help="Do not show progress bars.")
 @pass_client
 async def cli(  # noqa: PLR0917 (click callback)
-        client, asins, serial, output_dir, archive_all, chunk_frames, raw_only,
-        keep_encrypted, overwrite, check_device, no_progress):
+    client,
+    asins,
+    serial,
+    output_dir,
+    archive_all,
+    chunk_frames,
+    raw_only,
+    keep_encrypted,
+    overwrite,
+    check_device,
+    no_progress,
+):
     """Archive spatial audio titles by decrypting on a Widevine L1 Android device.
 
     The phone needs genuine Widevine L1 that the license server accepts, USB
@@ -100,8 +135,16 @@ async def cli(  # noqa: PLR0917 (click callback)
         for asin in asins:
             try:
                 with docked_progress(1, enabled=show_progress):
-                    await archive_title(client, device, asin, output_dir, chunk_frames, raw_only,
-                                        keep_encrypted, overwrite)
+                    await archive_title(
+                        client,
+                        device,
+                        asin,
+                        output_dir,
+                        chunk_frames,
+                        raw_only,
+                        keep_encrypted,
+                        overwrite,
+                    )
             except NotSpatial as e:
                 click.echo(f"[{asin}] {e}")
             except Exception as e:  # keep going with the rest of the library
@@ -119,8 +162,8 @@ class NotSpatial(Exception):
 
 
 async def archive_title(  # noqa: PLR0917
-        client, device, asin, output_dir, chunk_frames, raw_only,
-        keep_encrypted, overwrite) -> None:
+    client, device, asin, output_dir, chunk_frames, raw_only, keep_encrypted, overwrite
+) -> None:
     """Archive one title. Runs inside a one-row ``docked_progress`` block."""
     library = await Library.from_api(client, asins=asin)
     item = next((i for i in library if i.asin == asin), None)
@@ -163,7 +206,9 @@ async def archive_title(  # noqa: PLR0917
         data = encrypted.read_bytes()
         mp4 = parse_cenc_mp4(data)
         if not mp4.continuous_counter():
-            raise click.ClickException("sample IVs are not a continuous AES-CTR counter")
+            raise click.ClickException(
+                "sample IVs are not a continuous AES-CTR counter"
+            )
         frame_size = mp4.frame_size
         frames = len(mp4.samples)
         click.echo(
@@ -181,7 +226,9 @@ async def archive_title(  # noqa: PLR0917
                 "licenseChallenge": challenge["challenge"],
             },
         )
-        key_status = device.call("response", response=license_response["license"])["keyStatus"]
+        key_status = device.call("response", response=license_response["license"])[
+            "keyStatus"
+        ]
         if key_status.get("PlayAllowed") != "True":
             raise click.ClickException(f"license not playable: {key_status}")
 
@@ -198,9 +245,16 @@ async def archive_title(  # noqa: PLR0917
             shown[0] = event["frames"]
 
         result = device.call(
-            "decrypt", path=remote_in, output=remote_out, keyId=mp4.key_id,
-            iv0=f"{mp4.samples[0].iv:032x}", frameSize=frame_size, chunkFrames=chunk_frames,
-            frameCount=frames, startFrame=0, runs=mp4.runs(),
+            "decrypt",
+            path=remote_in,
+            output=remote_out,
+            keyId=mp4.key_id,
+            iv0=f"{mp4.samples[0].iv:032x}",
+            frameSize=frame_size,
+            chunkFrames=chunk_frames,
+            frameCount=frames,
+            startFrame=0,
+            runs=mp4.runs(),
             on_event=decrypted,
         )
         if bar is not None:
@@ -217,12 +271,16 @@ async def archive_title(  # noqa: PLR0917
 
         plain = plain_file.read_bytes()
         if len(plain) != frames * frame_size:
-            raise click.ClickException(f"plaintext is {len(plain)} bytes, expected {frames * frame_size}")
+            raise click.ClickException(
+                f"plaintext is {len(plain)} bytes, expected {frames * frame_size}"
+            )
         bad = sum(
-            1 for i in range(0, len(plain), frame_size) if plain[i:i + 2] != EAC3_SYNC
+            1 for i in range(0, len(plain), frame_size) if plain[i : i + 2] != EAC3_SYNC
         )
         if bad:
-            raise click.ClickException(f"{bad} of {frames} frames lack the E-AC-3 syncword")
+            raise click.ClickException(
+                f"{bad} of {frames} frames lack the E-AC-3 syncword"
+            )
         click.echo(
             f"[{asin}] decrypted on device in {result['elapsedMs'] / 1000:.0f}s; "
             f"{frames}/{frames} frames valid"
@@ -236,18 +294,21 @@ async def archive_title(  # noqa: PLR0917
             output = target
         if keep_encrypted:
             shutil.copy(encrypted, output_dir / f"{base}.encrypted.mp4")
-        (output_dir / f"{base}.spatial.json").write_text(json.dumps({
-            "asin": asin,
-            "title": title,
-            "codec": manifest.codec,
-            "duration_s": manifest.duration_s,
-            "frame_size": frame_size,
-            "frames": frames,
-            "kid": mp4.key_id,
-            "md5_ec3": hashlib.md5(plain, usedforsecurity=False).hexdigest(),
-            "output": output.name,
-            "chapters": chapters,
-        }, indent=2))
+        (output_dir / f"{base}.spatial.json").write_text(
+            json.dumps(
+                {
+                    "asin": asin,
+                    "title": title,
+                    "codec": manifest.codec,
+                    "duration_s": manifest.duration_s,
+                    "frame_size": frame_size,
+                    "frames": frames,
+                    "kid": mp4.key_id,
+                    "md5_ec3": hashlib.md5(plain, usedforsecurity=False).hexdigest(),
+                    "output": output.name,
+                    "chapters": chapters,
+                },
+                indent=2,
+            )
+        )
         click.echo(f"[{asin}] wrote {output}")
-
-
