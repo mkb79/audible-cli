@@ -46,7 +46,10 @@ async def request_spatial_license(client, asin: str) -> dict:
     )
     content_license = response["content_license"]
     if content_license.get("status_code") != "Granted":
-        raise RuntimeError(f"license {content_license.get('status_code')}: {content_license.get('message')}")
+        raise RuntimeError(f"license {content_license.get('status_code')}")
+    if not (content_license.get("license_response") or "").startswith("http"):
+        # a non-spatial title answers with a voucher instead of a manifest URL
+        raise RuntimeError("no DASH manifest")
     if content_license.get("drm_type") != "Widevine":
         raise RuntimeError(f"unexpected drm_type {content_license.get('drm_type')}")
     if not content_license.get("license_response", "").startswith("http"):

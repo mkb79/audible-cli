@@ -84,9 +84,12 @@ async def cli(client, asins, serial, output_dir, archive_all, chunk_frames, raw_
         if health.get("securityLevel") != "L1":
             raise click.ClickException("device does not report Widevine L1")
         if archive_all:
-            library = await Library.from_api(client, response_groups="media,rights,product_desc")
-            asins = tuple(item.asin for item in library if _is_spatial(item))
-            click.echo(f"{len(asins)} spatial titles in library")
+            # The library API has no reliable spatial flag, so every title is
+            # probed with a spatial license request and skipped when Audible
+            # does not answer with a Widevine DASH manifest.
+            library = await Library.from_api(client)
+            asins = tuple(item.asin for item in library if not item.is_parent_podcast)
+            click.echo(f"probing {len(asins)} library titles for spatial renditions")
         if not asins:
             raise click.ClickException("no ASINs given (pass ASINs or use --all)")
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -95,6 +98,8 @@ async def cli(client, asins, serial, output_dir, archive_all, chunk_frames, raw_
             try:
                 await archive_title(client, device, asin, output_dir, chunk_frames, raw_only,
                                     keep_encrypted, overwrite)
+            except NotSpatial as e:
+                click.echo(f"[{asin}] {e}")
             except Exception as e:  # keep going with the rest of the library
                 failures += 1
                 logger.exception("archiving %s failed", asin)
@@ -105,12 +110,8 @@ async def cli(client, asins, serial, output_dir, archive_all, chunk_frames, raw_
         device.close()
 
 
-def _is_spatial(item) -> bool:
-    for key in ("spatial_audio", "spatial", "is_spatial"):
-        value = getattr(item, key, None)
-        if value is not None:
-            return bool(value)
-    return False
+class NotSpatial(Exception):
+    """The title has no Widevine DASH (spatial) rendition."""
 
 
 async def archive_title(client, device, asin, output_dir, chunk_frames, raw_only,
@@ -127,7 +128,10 @@ async def archive_title(client, device, asin, output_dir, chunk_frames, raw_only
         return
 
     click.echo(f"[{asin}] requesting spatial license")
-    content_license = await request_spatial_license(client, asin)
+    try:
+        content_license = await request_spatial_license(client, asin)
+    except RuntimeError as e:
+        raise NotSpatial(f"no spatial rendition ({e})") from e
     manifest = fetch_manifest(content_license["license_response"])
     chapters = (content_license.get("content_metadata") or {}).get("chapter_info") or {}
     click.echo(
