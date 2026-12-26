@@ -154,14 +154,13 @@ jobs:
         enable-cache: false
 
     - name: Set up Java
-      # Only to build the Android helper jar that `audible spatial` pushes to
-      # the phone; the executable itself does not need Java.
+      # Java is only needed to build the Android helper.
       uses: actions/setup-java@v5
       with:
         distribution: temurin
         java-version: "21"
 
-    - name: Build the Android helper for audible spatial
+    - name: Build the Android helper
       run: uv run --locked python -m audible_cli._l1.build_jar
 
     - name: Build with pyinstaller for ${{matrix.TARGET}}

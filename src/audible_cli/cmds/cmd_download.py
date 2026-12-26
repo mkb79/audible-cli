@@ -763,6 +763,14 @@ def display_counter():
         logger.info("No new files downloaded.")
 
 
+def _spatial_download(ctx: click.Context, param: click.Parameter, value: bool) -> None:
+    """Stop before opening a client or starting any other requested downloads."""
+    if value and not ctx.resilient_parsing:
+        raise click.ClickException(
+            "Spatial audio downloads are unavailable. No files were downloaded."
+        )
+
+
 @click.command("download")
 @click.option(
     "--output-dir", "-o",
@@ -799,6 +807,13 @@ def display_counter():
     "--aax-fallback",
     is_flag=True,
     help="Download book in aax format and fallback to aaxc, if former is not supported."
+)
+@click.option(
+    "--spatial",
+    is_flag=True,
+    expose_value=False,
+    callback=_spatial_download,
+    help="Reserved for spatial audio. Currently stops without downloading any files."
 )
 @click.option(
     "--quality", "-q",

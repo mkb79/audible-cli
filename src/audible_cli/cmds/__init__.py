@@ -7,7 +7,6 @@ from . import (
     cmd_library,
     cmd_manage,
     cmd_quickstart,
-    cmd_spatial,
     cmd_wishlist,
 )
 
@@ -19,7 +18,6 @@ cli_cmds = [
     cmd_library.cli,
     cmd_manage.cli,
     cmd_quickstart.cli,
-    cmd_spatial.cli,
     cmd_wishlist.cli
 ]
 

@@ -108,10 +108,6 @@ Prebuilt binaries are available on the [releases page](https://github.com/mkb79/
 > arm64, which uses `pycryptodome` because `cryptography` publishes no wheel
 > for it. Either way you are not on the slow pure-Python fallback.
 
-> ℹ️ The executables also contain the Android helper that `audible spatial`
-> pushes to the phone, so that command works from them without a JDK. When
-> building one yourself, see [The on-device helper is built from source](#the-on-device-helper-is-built-from-source).
-
 **Windows** — [x86_64 onedir](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_x86_64_dir.zip) (recommended), [x86_64 onefile](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_x86_64.zip)  
 Also on ARM: [arm64 onedir](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_arm64_dir.zip), [arm64 onefile](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_arm64.zip)
 
@@ -199,7 +195,9 @@ a specific profile, run `audible -P android library list` or
 | Goal | Command |
 |------|---------|
 | List all audiobooks | `audible library list` |
-| Export library to JSON | `audible library export --output library.json` |
+| List titles marked as spatial audio | `audible library list --spatial` |
+| Export library to JSON | `audible library export --format json --output library.json` |
+| Export spatial titles to CSV | `audible library export --spatial --format csv --output spatial.csv` |
 | Add to wishlist | `audible wishlist add --asin B004V00AEG` |
 | Download since date | `audible download --start-date "2023-01-01" --aaxc --all` |
 | Switch profile | `audible -P germany library list` |
@@ -370,7 +368,6 @@ from Audible on a daily schedule using this action.
 - **activation-bytes** → Manage DRM activation keys  
 - **api** → Call raw Audible API endpoints  
 - **download** → Download audiobooks  
-- **spatial** → Experimental, requires a separate Android helper
 - **library** → List, export your library  
 - **wishlist** → Manage wishlist (list, add, remove, export)  
 - **manage** → Profiles, configs, auth-files  
@@ -384,74 +381,19 @@ audible <command> -h
 
 ---
 
-## 🎧 Spatial audio (Dolby Atmos) via a Widevine L1 phone
+## 🎧 Spatial audio in your library
 
-> [!NOTE]
-> The generated helper JAR is no longer tracked in Git. A fresh checkout
-> does not include it, so the spatial command is unavailable there.
+Use `audible library list --spatial` to list titles that Audible marks as
+spatial audio. The same filter works with `library export` in JSON, CSV
+and TSV. You can combine it with `--start-date`, `--end-date` and
+`--resolve-podcasts`.
 
-Audible delivers spatial titles as DASH streams protected with Widevine. The
-content key only ever exists inside a Widevine L1 trusted execution environment,
-so `audible spatial` borrows one: an Android phone with genuine L1 Widevine
-connected over USB (adb). The phone decrypts the E-AC-3 JOC bitstream *without
-decoding it*, and the result is a lossless, unencrypted copy in the original
-container structure, plus a raw `.ec3` stream on request.
+The filter uses the audio assets in your library metadata. Titles without
+a spatial label are left out. You can use any profile without connecting
+a phone. A library with no matches produces an empty list.
 
-```shell
-audible spatial B0DWB2R952 --output-dir ~/audiobooks
-audible spatial --all                       # every spatial title in the library
-audible spatial --check-device              # just report the phone's Widevine status
-```
-
-What you need on the phone:
-
-- genuine **Widevine L1** that the license server accepts (`--check-device` reports it);
-- **USB debugging** enabled (nothing is installed: the helper is pushed to
-  `/data/local/tmp` and started with `app_process`, screen may be off, no root);
-- a license that does not require a secure decoder.
-
-The same 8 kB helper runs unmodified on Android 5.1 and Android 10. The first
-time a given phone is used from the adb shell user, it performs the standard
-Widevine provisioning round-trip with Google (a few seconds).
-
-### The on-device helper is built from source
-
-The helper (`src/audible_cli/_l1/java`) is not stored as a compiled jar in git.
-It is compiled when needed:
-
-- **Packages.** Building an sdist or a wheel (`python -m build`, `pip wheel`,
-  `uv build`) compiles it and ships `audible-l1.jar` inside the package, so
-  installing a release needs no build tools. The standalone executables below
-  include it too.
-- **A checkout.** With an editable install (`pip install -e .`,
-  `uv sync`) the jar is built the first time `audible spatial` runs and
-  whenever the source has changed since.
-- **By hand.** `python -m audible_cli._l1.build_jar` (`--check` reports whether
-  it is up to date). Run this before PyInstaller builds a standalone
-  executable, and pass `--collect-data audible_cli` so the jar goes in.
-
-Building needs a JDK (`javac`) and a DEX compiler: the Android SDK's
-`d8` (build-tools) or legacy `dx` if installed, otherwise R8 is downloaded
-once from Google Maven (set `AUDIBLE_L1_NO_DOWNLOAD=1` to forbid that, or
-`D8`/`R8_JAR` to point at a copy). The Android platform jar is not required;
-the helper compiles against the compile-time stand-ins in
-`src/audible_cli/_l1/stubs`. To build a package without a JDK, set
-`AUDIBLE_L1_SKIP_JAR=1`; `audible spatial` then needs a JDK at run time.
-
-How it works, in short: `MediaDrm` obtains the license on the phone;
-`MediaCodec` + `MediaCrypto` decrypt each frame with AES-CTR in the TEE and hand
-the plaintext to the AOSP passthrough decoder `OMX.google.raw.decoder`, which
-copies it to its output unchanged. The host never sees a key. Output files:
-
-| File | Content |
-|---|---|
-| `<title>.mp4` | unencrypted fragmented MP4, original structure and timing (the archive) |
-| `<title>.spatial.json` | metadata, chapters and checksums |
-
-Limitations: the stream must use the `cenc` scheme (AES-CTR) with a constant
-frame size and continuous sample IVs (Audible's E-AC-3 JOC renditions do); AC-4
-renditions are not requested. Throughput is bounded by the USB link: a 54-minute
-title takes about 8 minutes end to end, roughly 4 of which are transfers.
+`audible download --spatial` is a placeholder. It exits with status 1
+before downloading anything, even if you also select another format.
 
 ---
 

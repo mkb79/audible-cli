@@ -202,6 +202,16 @@ class LibraryItem(BaseItem):
     def _prepare_data(self, data: dict) -> dict:
         return data.get("item", data)
 
+    def has_spatial_audio(self) -> bool:
+        """Whether Audible labels an audio asset as spatial in the library."""
+        details = self.asset_details
+        if not isinstance(details, list):
+            return False
+        return any(
+            isinstance(asset, dict) and asset.get("is_spatial") is True
+            for asset in details
+        )
+
     def _get_codec(self, quality: str):
         """Resolve the codec to download in.
 

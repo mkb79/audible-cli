@@ -1,13 +1,7 @@
 """Hatch build hook: build the Android helper jar into the package.
 
-The on-device helper used by ``audible spatial`` is distributed as Java source
-only. Building an sdist or a wheel compiles it (``audible_cli/_l1/build_jar.py``)
-and ships the resulting ``audible-l1.jar`` inside the package. An editable
-install is left alone: when running from a checkout the jar is built on demand
-the first time it is needed.
-
-Set ``AUDIBLE_L1_SKIP_JAR=1`` to build without the helper (for example on a
-machine without a JDK); ``audible spatial`` then needs a JDK at run time.
+The hook runs for source distributions and wheels. It skips editable installs.
+Set ``AUDIBLE_L1_SKIP_JAR=1`` to build without the helper.
 """
 
 from __future__ import annotations
