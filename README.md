@@ -108,6 +108,10 @@ Prebuilt binaries are available on the [releases page](https://github.com/mkb79/
 > arm64, which uses `pycryptodome` because `cryptography` publishes no wheel
 > for it. Either way you are not on the slow pure-Python fallback.
 
+> ℹ️ The executables also contain the Android helper that `audible spatial`
+> pushes to the phone, so that command works from them without a JDK. When
+> building one yourself, see [The on-device helper is built from source](#the-on-device-helper-is-built-from-source).
+
 **Windows** — [x86_64 onedir](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_x86_64_dir.zip) (recommended), [x86_64 onefile](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_x86_64.zip)  
 Also on ARM: [arm64 onedir](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_arm64_dir.zip), [arm64 onefile](https://github.com/mkb79/audible-cli/releases/latest/download/audible_win_arm64.zip)
 
@@ -409,6 +413,30 @@ What you need on the phone:
 The same 8 kB helper runs unmodified on Android 5.1 and Android 10. The first
 time a given phone is used from the adb shell user, it performs the standard
 Widevine provisioning round-trip with Google (a few seconds).
+
+### The on-device helper is built from source
+
+The helper (`src/audible_cli/_l1/java`) is not stored as a compiled jar in git.
+It is compiled when needed:
+
+- **Packages.** Building an sdist or a wheel (`python -m build`, `pip wheel`,
+  `uv build`) compiles it and ships `audible-l1.jar` inside the package, so
+  installing a release needs no build tools. The standalone executables below
+  include it too.
+- **A checkout.** With an editable install (`pip install -e .`,
+  `uv sync`) the jar is built the first time `audible spatial` runs and
+  whenever the source has changed since.
+- **By hand.** `python -m audible_cli._l1.build_jar` (`--check` reports whether
+  it is up to date). Run this before PyInstaller builds a standalone
+  executable, and pass `--collect-data audible_cli` so the jar goes in.
+
+Building needs a JDK (`javac`) and a DEX compiler: the Android SDK's
+`d8` (build-tools) or legacy `dx` if installed, otherwise R8 is downloaded
+once from Google Maven (set `AUDIBLE_L1_NO_DOWNLOAD=1` to forbid that, or
+`D8`/`R8_JAR` to point at a copy). The Android platform jar is not required;
+the helper compiles against the compile-time stand-ins in
+`src/audible_cli/_l1/stubs`. To build a package without a JDK, set
+`AUDIBLE_L1_SKIP_JAR=1`; `audible spatial` then needs a JDK at run time.
 
 How it works, in short: `MediaDrm` obtains the license on the phone;
 `MediaCodec` + `MediaCrypto` decrypt each frame with AES-CTR in the TEE and hand

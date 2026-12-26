@@ -63,6 +63,8 @@ audible-quickstart = "audible_cli:quickstart"
 
 [dependency-groups]
 dev = [
+    # The build hook (hatch_build.py) is exercised by the tests.
+    "hatchling>=1.26",
     # Generate disposable registration keys in tests with the pure Python stack.
     "pyasn1>=0.6.1",
     "pyinstaller",
@@ -73,8 +75,13 @@ dev = [
     "ruff==0.16.4"
 ]
 
+# Compiles the Android helper jar (src/audible_cli/_l1) into sdists and wheels.
+[tool.hatch.build.hooks.custom]
+enable-by-default = true
+
 [tool.hatch.build.targets.sdist]
-include = ["src/audible_cli"]
+# The build recipe (hatch_build.py) must ship with the source distribution.
+include = ["src/audible_cli", "hatch_build.py"]
 
 [tool.hatch.build.targets.wheel]
 include = ["src/audible_cli"]

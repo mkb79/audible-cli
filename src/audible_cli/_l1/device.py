@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-import pathlib
 import socket
 import subprocess
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 
-JAR = pathlib.Path(__file__).with_name("audible-l1.jar")
 REMOTE_JAR = "/data/local/tmp/audible-l1.jar"
 REMOTE_DIR = "/data/local/tmp/audible_l1"
 SOCKET_NAME = "audible_l1_oracle"
@@ -64,10 +64,17 @@ class L1Device:
             )
         return proc.stdout if binary else proc.stdout.decode(errors="replace")
 
-    def push(self, local: pathlib.Path | str, remote: str) -> None:
+    def _remote_md5(self) -> str | None:
+        """MD5 of the helper on the phone, or None when it is not there."""
+        out = str(
+            self.run("shell", f"md5sum {REMOTE_JAR} 2>/dev/null || true", check=False)
+        ).strip()
+        return out.split()[0] if out else None
+
+    def push(self, local: Path | str, remote: str) -> None:
         self.run("push", str(local), remote)
 
-    def pull(self, remote: str, local: pathlib.Path | str) -> None:
+    def pull(self, remote: str, local: Path | str) -> None:
         self.run("pull", remote, str(local))
 
     def shell(self, command: str) -> str:
@@ -75,15 +82,26 @@ class L1Device:
 
     # -- helper lifecycle ---------------------------------------------------
     def start(self) -> dict:
-        """Push the helper if needed, launch it and return its ``health`` reply."""
-        if not JAR.is_file():
-            raise L1DeviceError(f"helper jar missing: {JAR}")
+        """Push the helper if needed, launch it and return its ``health`` reply.
+
+        The helper jar is not shipped in git: it is built from the Java source
+        on first use (and whenever the source changes) when running from a
+        checkout, and shipped prebuilt in packages and standalone executables.
+        """
+        # Imported here, not at module level: the CLI imports this module, and
+        # importing the build recipe that way would make
+        # `python -m audible_cli._l1.build_jar` execute it twice.
+        from .build_jar import JarBuildError, ensure_jar  # noqa: PLC0415
+
+        try:
+            jar: Path = ensure_jar(log=logger.info)
+        except JarBuildError as e:
+            raise L1DeviceError(str(e)) from e
         self.shell(f"mkdir -p {REMOTE_DIR}")
-        remote_size = self.shell(
-            f"stat -c %s {REMOTE_JAR} 2>/dev/null || echo 0"
-        ).strip()
-        if remote_size != str(JAR.stat().st_size):
-            self.push(JAR, REMOTE_JAR)
+        remote_md5 = self._remote_md5()
+        local_md5 = hashlib.md5(jar.read_bytes(), usedforsecurity=False).hexdigest()
+        if remote_md5 != local_md5:
+            self.push(jar, REMOTE_JAR)
         self._proc = subprocess.Popen(  # noqa: S603 (fixed argv, no shell)
             [
                 self.adb,
