@@ -136,3 +136,7 @@ dmypy.json
 .pyre/
 
 .idea
+.test-config/
+
+# Local Android build output
+/src/audible_cli/_l1/*.jar

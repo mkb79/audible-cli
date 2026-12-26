@@ -326,6 +326,7 @@ from Audible on a daily schedule using this action.
 - **activation-bytes** → Manage DRM activation keys  
 - **api** → Call raw Audible API endpoints  
 - **download** → Download audiobooks  
+- **spatial** → Archive spatial audio (Dolby Atmos) titles by decrypting on a Widevine L1 Android phone over adb  
 - **library** → List, export your library  
 - **wishlist** → Manage wishlist (list, add, remove, export)  
 - **manage** → Profiles, configs, auth-files  
@@ -336,6 +337,49 @@ Show help:
 ```shell
 audible <command> -h
 ```
+
+---
+
+## 🎧 Spatial audio (Dolby Atmos) via a Widevine L1 phone
+
+Audible delivers spatial titles as DASH streams protected with Widevine. The
+content key only ever exists inside a Widevine L1 trusted execution environment,
+so `audible spatial` borrows one: an Android phone with genuine L1 Widevine
+connected over USB (adb). The phone decrypts the E-AC-3 JOC bitstream *without
+decoding it*, and the result is a lossless, unencrypted copy in the original
+container structure, plus a raw `.ec3` stream on request.
+
+```shell
+audible spatial B0DWB2R952 --output-dir ~/audiobooks
+audible spatial --all                       # every spatial title in the library
+audible spatial --check-device              # just report the phone's Widevine status
+```
+
+What you need on the phone:
+
+- genuine **Widevine L1** that the license server accepts (`--check-device` reports it);
+- **USB debugging** enabled (nothing is installed: the helper is pushed to
+  `/data/local/tmp` and started with `app_process`, screen may be off, no root);
+- a license that does not require a secure decoder.
+
+The same 8 kB helper runs unmodified on Android 5.1 and Android 10. The first
+time a given phone is used from the adb shell user, it performs the standard
+Widevine provisioning round-trip with Google (a few seconds).
+
+How it works, in short: `MediaDrm` obtains the license on the phone;
+`MediaCodec` + `MediaCrypto` decrypt each frame with AES-CTR in the TEE and hand
+the plaintext to the AOSP passthrough decoder `OMX.google.raw.decoder`, which
+copies it to its output unchanged. The host never sees a key. Output files:
+
+| File | Content |
+|---|---|
+| `<title>.mp4` | unencrypted fragmented MP4, original structure and timing (the archive) |
+| `<title>.spatial.json` | metadata, chapters and checksums |
+
+Limitations: the stream must use the `cenc` scheme (AES-CTR) with a constant
+frame size and continuous sample IVs (Audible's E-AC-3 JOC renditions do); AC-4
+renditions are not requested. Throughput is bounded by the USB link: a 54-minute
+title takes about 8 minutes end to end, roughly 4 of which are transfers.
 
 ---
 
