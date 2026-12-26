@@ -165,8 +165,15 @@ audible manage auth-file add --auth-file android.json --country-code us --androi
 The command prints a short code; open `https://www.amazon.<domain>/code` in a
 browser signed in to your Audible account and enter it. No password is typed
 into the terminal. The resulting auth file is used like any other
-(`audible manage profile add ...`). `audible quickstart` offers the same
-login as its first question.
+(`audible manage profile add ...`).
+
+To log in and add the profile in one command:
+
+```shell
+audible manage profile add --profile me --country-code us --auth-file android.json --android --is-primary
+```
+
+`audible quickstart` offers the same login as its first question.
 
 ---
 

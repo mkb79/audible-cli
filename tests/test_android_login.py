@@ -127,3 +127,41 @@ def test_cli_default_login_still_asks_for_credentials(monkeypatch):
     assert result.exit_code == 0, result.output
     assert calls["android"] is False
     assert calls["username"] == "someone@example.com"
+
+
+def test_profile_add_android_creates_the_auth_file(monkeypatch):
+    # `profile add --android` is the one-command form: when the auth file does
+    # not exist yet, the Android login creates it before the profile is added.
+    calls = {}
+
+    def fake_build(**kw):
+        calls.update(kw)
+        kw["filename"].write_text("{}")
+
+    monkeypatch.setattr(cmd_manage, "build_auth_file", fake_build)
+    session = Session()
+    session.app_dir.mkdir(parents=True, exist_ok=True)
+    (session.app_dir / "config.toml").write_text("[APP]\n")
+    result = CliRunner().invoke(
+        cmd_manage.cli,
+        ["profile", "add", "-P", "me", "-cc", "us", "-f", "android.json", "--android"],
+        obj=session,
+    )
+    assert result.exit_code == 0, result.output
+    assert calls["android"] is True
+    assert calls["filename"].name == "android.json"
+    assert session.config.has_profile("me")
+    assert session.config.get_profile_option("me", "auth_file") == "android.json"
+
+
+def test_profile_add_still_requires_an_existing_auth_file_without_android(monkeypatch):
+    session = Session()
+    session.app_dir.mkdir(parents=True, exist_ok=True)
+    (session.app_dir / "config.toml").write_text("[APP]\n")
+    result = CliRunner().invoke(
+        cmd_manage.cli,
+        ["profile", "add", "-P", "me", "-cc", "us", "-f", "missing.json"],
+        obj=session,
+    )
+    assert result.exit_code != 0
+    assert not session.config.has_profile("me")

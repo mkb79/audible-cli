@@ -6,7 +6,7 @@ import click
 from click import echo
 from tabulate import tabulate
 
-from .._dialog import DialogOption, ask
+from .._dialog import DialogOption, ask, say
 from ..constants import AVAILABLE_MARKETPLACES
 from ..decorators import pass_session
 from ..exceptions import AudibleCliException
@@ -91,20 +91,39 @@ def list_profiles(session):
     type=click.Path(exists=False, file_okay=True),
     prompt="Please enter name for the auth file",
     help="The auth file name (without dir) to be added. "
-         "The auth file must exist.",
+         "The auth file must exist, unless --android creates it.",
     cls=DialogOption,
 )
 @click.option(
     "--is-primary",
     is_flag=True,
 )
+@click.option(
+    "--android",
+    is_flag=True,
+    help="Create the auth file first with the Android device-code login "
+         "(confirm a short code at amazon.<domain>/code in a browser) when it "
+         "does not exist yet. Recommended over iPhone registrations, which have "
+         "been refused licenses since October 2026."
+)
 @pass_session
 @click.pass_context
-def add_profile(ctx, session, profile, country_code, auth_file, is_primary):
+def add_profile(ctx, session, profile, country_code, auth_file, is_primary, android):
     """Adds a profile to config file."""
-    if not (session.config.dirname / auth_file).exists():
-        logger.error("Auth file doesn't exists")
-        raise click.Abort()
+    auth_path = session.config.dirname / auth_file
+    if not auth_path.exists():
+        if not android:
+            logger.error("Auth file doesn't exists")
+            raise click.Abort()
+        say()
+        build_auth_file(
+            filename=auth_path,
+            username=None,
+            password=None,
+            country_code=country_code,
+            file_password=None,
+            android=True
+        )
 
     session.config.add_profile(
         name=profile,
