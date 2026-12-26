@@ -8,6 +8,8 @@ import pathlib
 import random
 import shutil
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 
@@ -200,17 +202,13 @@ def prompt_approval_callback() -> None:
 
 
 EXTERNAL_LOGIN_INSTRUCTIONS = """\
-Please copy the following url and insert it into a web browser of your choice:
+Open this URL in a browser and sign in to your account.
 
 {url}
 
-Now you have to login with your Amazon credentials. After submit your username
-and password you have to do this a second time and solving a captcha before
-sending the login form.
-
-After login, your browser will show you an error page (Page not found). Do not
-worry about this. It has to be like this. Please copy the url from the address
-bar in your browser now."""
+After signing in, copy the full address from your browser, even if the
+final page says "Page not found". It contains a temporary login code.
+Paste it below. Your input will be hidden."""
 
 
 def prompt_external_callback(url: str) -> str:
@@ -236,12 +234,52 @@ def prompt_external_callback(url: str) -> str:
     say(EXTERNAL_LOGIN_INSTRUCTIONS.format(url=url))
     say()
 
-    return ask("Please insert the copied url (after login)")
+    return ask("Please insert the copied url (after login)", hide_input=True)
 
 
 def full_response_callback(resp: httpx.Response) -> httpx.Response:
     raise_for_status(resp)
     return resp
+
+
+def _login(
+        username: str | None,
+        password: str | None,
+        country_code: str,
+        *,
+        external_login: bool,
+        with_username: bool,
+        android: bool
+) -> Authenticator:
+    say()
+    say("Sign in to your Audible account.", bold=True)
+    if android:
+        # Android app profile + device-code login: the browser confirms a
+        # short code, so neither username nor password are used here.
+        return android_login(locale=country_code)
+    if external_login:
+        try:
+            return Authenticator.from_login_external(
+                locale=country_code,
+                with_username=with_username,
+                login_url_callback=prompt_external_callback)
+        except (httpx.InvalidURL, KeyError) as error:
+            if isinstance(error, KeyError) and error.args != ("openid.oa2.authorization_code",):
+                raise AudibleCliException(
+                    "The browser login returned incomplete credentials."
+                ) from error
+            raise AudibleCliException(
+                "Browser login failed. Check that you copied the final URL."
+            ) from error
+
+    return Authenticator.from_login(
+        username=username,
+        password=password,
+        locale=country_code,
+        captcha_callback=prompt_captcha_callback,
+        otp_callback=prompt_otp_callback,
+        cvf_callback=prompt_cvf_callback,
+        approval_callback=prompt_approval_callback)
 
 
 def build_auth_file(
@@ -254,42 +292,28 @@ def build_auth_file(
         with_username: bool = False,
         android: bool = False
 ) -> None:
-    say()
-    say("Login with amazon to your audible account now.", bold=True)
-
-    # Normalize once: the signature allows a str, but the parent directory is
-    # created further down, after the login has already registered the device
+    """Register a device and save its credentials in a new, private file."""
     filename = pathlib.Path(filename)
-    file_options = {"filename": filename}
-    if file_password:
-        file_options.update(
-            password=file_password,
-            encryption=DEFAULT_AUTH_FILE_ENCRYPTION
-        )
+    if filename.exists() or filename.is_symlink():
+        raise AudibleCliException(f"{filename.name} already exists.")
 
-    if android:
-        # Android app profile + device-code login: the browser confirms a
-        # short code, so neither username nor password are used here.
-        auth = android_login(locale=country_code)
-    elif external_login:
-        auth = Authenticator.from_login_external(
-            locale=country_code,
-            with_username=with_username,
-            login_url_callback=prompt_external_callback)
-    else:
-        auth = Authenticator.from_login(
-            username=username,
-            password=password,
-            locale=country_code,
-            captcha_callback=prompt_captcha_callback,
-            otp_callback=prompt_otp_callback,
-            cvf_callback=prompt_cvf_callback,
-            approval_callback=prompt_approval_callback)
+    try:
+        with staged_file(filename, replace=False) as written:
+            auth = _login(
+                username, password, country_code, external_login=external_login,
+                with_username=with_username, android=android
+            )
+            auth.to_file(
+                filename=written,
+                password=file_password,
+                encryption=DEFAULT_AUTH_FILE_ENCRYPTION if file_password else False,
+                set_default=False
+            )
+    except OSError as error:
+        raise AudibleCliException(
+            f"Could not write {filename.name}: {error}"
+        ) from error
 
-    if not filename.parent.exists():
-        filename.parent.mkdir(parents=True)
-
-    auth.to_file(**file_options)
     device_name = (auth.device_info or {}).get("device_name") or "the device"
     logger.info("Successfully registered %s.", device_name)
 
@@ -376,6 +400,42 @@ def flush_directory(directory: pathlib.Path) -> None:
         os.close(handle)
 
 
+@contextmanager
+def staged_file(
+        target: pathlib.Path, *, replace: bool
+) -> Iterator[pathlib.Path]:
+    """Publish a complete file, keeping new credentials private throughout.
+
+    A login can take minutes. A file that appears while the user is in the
+    browser belongs to someone else. Linking the finished file into place
+    fails if the name has been taken, even after the initial existence check.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, name = tempfile.mkstemp(
+        dir=target.parent, prefix=f"{target.name}.", suffix=".new"
+    )
+    os.close(handle)
+    written = pathlib.Path(name)
+    try:
+        yield written
+        if replace:
+            shutil.copymode(target, written)
+        with written.open("r+b") as file:
+            os.fsync(file.fileno())
+        if replace:
+            os.replace(written, target)
+        else:
+            try:
+                os.link(written, target)
+            except FileExistsError as error:
+                raise AudibleCliException(
+                    f"{target.name} already exists."
+                ) from error
+    finally:
+        written.unlink(missing_ok=True)
+    flush_directory(target.parent)
+
+
 def read_auth_text(
         auth_file: pathlib.Path,
         shape: str,
@@ -449,32 +509,13 @@ def rewrite_auth_file(
         text: What it is to hold.
         password: What to encrypt with, or None to leave it in the open.
     """
-    handle, name = tempfile.mkstemp(
-        dir=auth_file.parent, prefix=f"{auth_file.name}.", suffix=".new"
-    )
-    os.close(handle)
-    written = pathlib.Path(name)
-
-    try:
+    with staged_file(auth_file, replace=True) as written:
         if password:
             AESCipher(password).to_file(
                 text, written, encryption=DEFAULT_AUTH_FILE_ENCRYPTION
             )
         else:
             written.write_text(text, encoding="utf-8")
-
-        shutil.copymode(auth_file, written)
-
-        # On disk before it takes the old file's place: a power cut after
-        # the rename but before the content is written out would leave
-        # neither the old file nor a readable new one.
-        with written.open("r+b") as file:
-            os.fsync(file.fileno())
-
-        os.replace(written, auth_file)
-        flush_directory(auth_file.parent)
-    finally:
-        written.unlink(missing_ok=True)
 
 
 def read_auth_file(

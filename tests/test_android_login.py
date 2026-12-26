@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from unittest import mock
 
 import httpx
@@ -16,9 +17,11 @@ from pyasn1.type import univ
 
 from audible_cli import _android_login
 from audible_cli._android_login import AndroidLoginError, android_login
+from audible_cli.cli import cli
 from audible_cli.cmds import cmd_manage
 from audible_cli.config import Session
-from audible_cli.utils import build_auth_file
+from audible_cli.exceptions import AudibleCliException, ProfileAlreadyExists
+from audible_cli.utils import build_auth_file, detect_auth_file
 
 
 PAIR = {
@@ -191,86 +194,202 @@ def test_bad_registration_never_writes_an_auth_file(
     assert not path.exists()
 
 
-def test_cli_android_flag_skips_credentials(monkeypatch):
-    calls = {}
-    monkeypatch.setattr(cmd_manage, "build_auth_file", lambda **kw: calls.update(kw))
+@pytest.fixture
+def session():
     session = Session()
-    session.app_dir.mkdir(parents=True, exist_ok=True)
     (session.app_dir / "config.toml").write_text("[APP]\n")
-    runner = CliRunner()
-    result = runner.invoke(
+    return session
+
+
+PROFILE = ["profile", "add", "-P", "me", "-cc", "us", "-f", "android.json"]
+
+
+@pytest.mark.parametrize(
+    ("options", "answers", "password"),
+    [
+        ([], "local\nlocal\n", "local"),
+        (["-p", ""], "", None),
+        (["-p", "local"], "", "local"),
+    ],
+)
+def test_new_profile_uses_the_auth_file_password(
+    *, session, amazon, clock, keys, options, answers, password
+):
+    amazon.side_effect = [httpx.Response(200, json=PAIR), registration(keys[0])]
+    result = CliRunner().invoke(
         cmd_manage.cli,
-        ["auth-file", "add", "-f", "android.json", "-cc", "us", "-p", "", "--android"],
+        [*PROFILE, "--android", "--is-primary", *options],
         obj=session,
+        input=answers,
     )
     assert result.exit_code == 0, result.output
-    assert calls["android"] is True
-    assert calls["username"] is None and calls["password"] is None
+    assert result.stdout == ""
+    assert "audible username" not in result.stderr
+    assert ("password for the auth file" in result.stderr) == bool(answers)
+    path = session.app_dir / "android.json"
+    assert detect_auth_file(path) == ("json" if password else "plain")
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o600
+    reloaded = Session()
+    assert reloaded.config.primary_profile == "me"
+    assert reloaded.get_auth_for_profile("me", password).locale.country_code == "us"
 
 
-def test_cli_default_login_still_asks_for_credentials(monkeypatch):
-    calls = {}
-    monkeypatch.setattr(cmd_manage, "build_auth_file", lambda **kw: calls.update(kw))
-    session = Session()
-    session.app_dir.mkdir(parents=True, exist_ok=True)
-    (session.app_dir / "config.toml").write_text("[APP]\n")
-    runner = CliRunner()
-    result = runner.invoke(
+def test_duplicate_profile_is_rejected_before_prompt_or_registration(session, amazon):
+    session.config.add_profile("me", "first.json", "de")
+    original = session.config.filename.read_bytes()
+    result = CliRunner().invoke(cmd_manage.cli, [*PROFILE, "--android"], obj=session)
+    assert isinstance(result.exception, ProfileAlreadyExists)
+    assert not result.output
+    amazon.assert_not_called()
+    assert not (session.app_dir / "android.json").exists()
+    assert session.config.filename.read_bytes() == original
+
+
+def test_existing_auth_file_is_reused_without_login_or_prompt(session, amazon):
+    path = session.app_dir / "android.json"
+    path.write_text("existing registration")
+    result = CliRunner().invoke(cmd_manage.cli, [*PROFILE, "--android"], obj=session)
+    assert result.exit_code == 0, result.output
+    assert "password" not in result.stderr
+    amazon.assert_not_called()
+    assert Session().config.get_profile_option("me", "auth_file") == "android.json"
+    assert path.read_text() == "existing registration"
+
+
+def test_profile_add_still_requires_an_existing_auth_file_without_android(session):
+    result = CliRunner().invoke(cmd_manage.cli, PROFILE, obj=session)
+    assert isinstance(result.exception, AudibleCliException)
+    assert "does not exist" in str(result.exception)
+    assert not session.config.has_profile("me")
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--external-login"],
+        ["--with-username"],
+        ["--audible-username", "someone"],
+        ["--audible-password", "secret"],
+    ],
+)
+def test_conflicting_logins_fail_before_any_prompt(session, flags, amazon):
+    result = CliRunner().invoke(
         cmd_manage.cli,
+        ["auth-file", "add", "-f", "test.json", "-cc", "us", "--android", *flags],
+        obj=session,
+    )
+    assert result.exit_code == 2
+    assert flags[0] in result.stderr
+    assert "password for the auth file" not in result.stderr
+    amazon.assert_not_called()
+
+
+def test_device_code_can_be_used_without_adding_a_profile(session, amazon, clock, keys):
+    amazon.side_effect = [httpx.Response(200, json=PAIR), registration(keys[0])]
+    result = CliRunner().invoke(
+        cli,
         [
+            "manage",
             "auth-file",
             "add",
             "-f",
-            "iphone.json",
+            "android.json",
             "-cc",
             "us",
             "-p",
             "",
-            "-au",
-            "someone@example.com",
-            "-ap",
-            "secret",
+            "--android",
         ],
-        obj=session,
     )
     assert result.exit_code == 0, result.output
-    assert calls["android"] is False
-    assert calls["username"] == "someone@example.com"
+    assert result.stdout == ""
+    assert "audible username" not in result.stderr
+    assert "audible password" not in result.stderr
+    assert (
+        Authenticator.from_file(session.app_dir / "android.json").locale.country_code
+        == "us"
+    )
+    assert not Session().config.data["profile"]
 
 
-def test_profile_add_android_creates_the_auth_file(monkeypatch):
-    # `profile add --android` is the one-command form: when the auth file does
-    # not exist yet, the Android login creates it before the profile is added.
-    calls = {}
-
-    def fake_build(**kw):
-        calls.update(kw)
-        kw["filename"].write_text("{}")
-
-    monkeypatch.setattr(cmd_manage, "build_auth_file", fake_build)
-    session = Session()
-    session.app_dir.mkdir(parents=True, exist_ok=True)
-    (session.app_dir / "config.toml").write_text("[APP]\n")
+def test_declining_an_existing_file_registers_the_new_one(amazon, clock, keys):
+    path = Session().app_dir / "audible.json"
+    path.write_text("leave this file alone")
+    amazon.side_effect = [httpx.Response(200, json=PAIR), registration(keys[0])]
     result = CliRunner().invoke(
-        cmd_manage.cli,
-        ["profile", "add", "-P", "me", "-cc", "us", "-f", "android.json", "--android"],
-        obj=session,
+        cli, ["quickstart"], input="\nus\n\nn\nnew.json\nn\n\ny\n"
     )
     assert result.exit_code == 0, result.output
-    assert calls["android"] is True
-    assert calls["filename"].name == "android.json"
-    assert session.config.has_profile("me")
-    assert session.config.get_profile_option("me", "auth_file") == "android.json"
+    assert result.stdout == ""
+    assert "Android device code" in result.stderr
+    assert "audible_password" not in result.stderr
+    assert path.read_text() == "leave this file alone"
+    assert Session().auth.locale.country_code == "us"
 
 
-def test_profile_add_still_requires_an_existing_auth_file_without_android(monkeypatch):
-    session = Session()
-    session.app_dir.mkdir(parents=True, exist_ok=True)
-    (session.app_dir / "config.toml").write_text("[APP]\n")
+def test_login_error_leaves_no_profile_or_secrets(session, amazon, clock):
+    amazon.side_effect = [
+        httpx.Response(200, json=PAIR),
+        httpx.Response(403, json={"error": {"message": PAIR["private_code"]}}),
+    ]
     result = CliRunner().invoke(
-        cmd_manage.cli,
-        ["profile", "add", "-P", "me", "-cc", "us", "-f", "missing.json"],
-        obj=session,
+        cmd_manage.cli, [*PROFILE, "--android", "-p", ""], obj=session
     )
-    assert result.exit_code != 0
+    assert isinstance(result.exception, AndroidLoginError)
+    assert PAIR["private_code"] not in result.output + str(result.exception)
+    assert list(session.app_dir.iterdir()) == [session.config.filename]
     assert not session.config.has_profile("me")
+    assert not Session().config.has_profile("me")
+
+
+def test_two_profiles_sign_separate_library_requests(amazon, clock, keys, monkeypatch):
+    # Exercise the same CLI boundary as a shell user. Only the network and
+    # the optional automatic browser are replaced.
+    monkeypatch.setattr(
+        "audible_cli.utils.playwright_external_login_url_callback",
+        mock.Mock(side_effect=ImportError),
+    )
+    iphone = registration(
+        keys[1], device_info={"device_name": "iPhone"}, customer_info={}
+    )
+    amazon.side_effect = [
+        httpx.Response(200, json=PAIR),
+        registration(keys[0]),
+        iphone,
+        httpx.Response(200, json={"items": []}),
+        httpx.Response(200, json={"items": []}),
+    ]
+    runner = CliRunner()
+
+    def run(*args, answers=None):
+        result = runner.invoke(cli, args, input=answers)
+        assert result.exit_code == 0, result.output
+        return result
+
+    run("quickstart", answers="android\nus\n\nn\ny\ny\n")
+    response = run(
+        "manage",
+        "auth-file",
+        "add",
+        "--external-login",
+        "-cc",
+        "us",
+        "-f",
+        "ios.json",
+        "-p",
+        "",
+        answers="https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=private-code\n",
+    )
+    assert "private-code" not in response.output
+    run("manage", "profile", "add", "-P", "iphone", "-cc", "us", "-f", "ios.json")
+    assert Session().config.primary_profile == "android"
+    assert Session().auth.device_private_key.startswith("-----BEGIN PRIVATE KEY-----")
+    assert Session().get_auth_for_profile("iphone").device_private_key == keys[1]
+    for name in ("android", "iphone"):
+        assert json.loads(run("-P", name, "api", "library").stdout) == {"items": []}
+    assert amazon.call_count == 5
+    for call in amazon.call_args_list[-2:]:
+        request = call.args[0]
+        assert request.headers["x-adp-signature"]
+        assert request.url.path.endswith("/library")

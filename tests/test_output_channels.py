@@ -145,12 +145,15 @@ def test_the_wizard_leaves_the_payload_stream_empty(tmp_path, monkeypatch):
     # Nothing a wizard says is a product, and a redirect must swallow no
     # question -- including the last, hence the walk to the end.
     monkeypatch.setenv("AUDIBLE_CONFIG_DIR", str(tmp_path))
-    # profile, country, auth file, (empty) password twice, Android? no,
+    # profile, country, auth file, no encryption, Android? no,
     # external browser? no, pre-amazon account? no, username, password
     # twice, continue
     answers = "\nde\n\n\nn\nn\nn\nsomeone\nsecret\nsecret\ny\n"
 
-    with mock.patch("audible_cli.cmds.cmd_quickstart.build_auth_file") as build:
+    with mock.patch(
+        "audible_cli.cmds.cmd_quickstart.build_auth_file",
+        side_effect=lambda **kw: kw["filename"].touch(),
+    ) as build:
         result = CliRunner().invoke(quickstart, [], input=answers)
 
     assert result.exit_code == 0, result.stderr
@@ -169,7 +172,10 @@ def test_the_wizard_offers_the_android_device_code_login(tmp_path, monkeypatch):
     monkeypatch.setenv("AUDIBLE_CONFIG_DIR", str(tmp_path))
     answers = "\nde\n\n\ny\ny\n"
 
-    with mock.patch("audible_cli.cmds.cmd_quickstart.build_auth_file") as build:
+    with mock.patch(
+        "audible_cli.cmds.cmd_quickstart.build_auth_file",
+        side_effect=lambda **kw: kw["filename"].touch(),
+    ) as build:
         result = CliRunner().invoke(quickstart, [], input=answers)
 
     assert result.exit_code == 0, result.stderr
@@ -237,8 +243,8 @@ def test_the_external_login_asks_on_the_conversation_channel(monkeypatch):
     @click.command()
     def cmd():
         click.echo("the payload")
-        click.echo(
-            prompt_external_callback("https://amazon.example/ap/signin"), err=True
+        assert prompt_external_callback("https://amazon.example/ap/signin") == (
+            "https://amazon.example/ap/maplanding?token=abc"
         )
 
     result = CliRunner().invoke(
@@ -248,7 +254,8 @@ def test_the_external_login_asks_on_the_conversation_channel(monkeypatch):
     assert result.stdout == "the payload\n"
     assert "https://amazon.example/ap/signin" in result.stderr
     assert "Please insert the copied url" in result.stderr
-    assert result.stderr.rstrip().endswith("maplanding?token=abc")
+    assert result.exit_code == 0, result.output
+    assert "maplanding?token=abc" not in result.output
 
 
 @pytest.mark.parametrize(

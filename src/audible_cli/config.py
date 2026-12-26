@@ -2,6 +2,7 @@ import copy
 import logging
 import os
 import pathlib
+from collections.abc import Callable
 from typing import Any
 
 import audible
@@ -20,6 +21,7 @@ from .constants import (
     PLUGIN_PATH,
 )
 from .exceptions import AudibleCliException, ProfileAlreadyExists
+from .utils import staged_file
 
 
 logger = logging.getLogger("audible_cli.config")
@@ -53,6 +55,7 @@ class ConfigFile:
         # process see the profiles added to an earlier one.
         config_data = copy.deepcopy(DEFAULT_CONFIG_DATA)
         file_data = {}
+        self._saved_text: str | None = None
 
         if file_exists:
             if not filename.is_file():
@@ -60,7 +63,8 @@ class ConfigFile:
                     f"Config file {click.format_filename(filename)} "
                     f"does not exists"
                 )
-            file_data = toml.load(filename)
+            self._saved_text = filename.read_text(encoding="utf-8")
+            file_data = toml.loads(self._saved_text)
             logger.debug(
                 "Config loaded from %s",
                 click.format_filename(filename, shorten=True)
@@ -146,6 +150,8 @@ class ConfigFile:
             country_code: str,
             is_primary: bool = False,
             write_config: bool = True,
+            *,
+            create_auth_file: Callable[[pathlib.Path], None] | None = None,
             **additional_options
     ) -> None:
         """Adds a new profile to the config.
@@ -158,11 +164,23 @@ class ConfigFile:
             is_primary: If ``True``, this profile is set as primary in the
                 ``APP`` section
             write_config: If ``True``, save the config to file
+            create_auth_file: Create a new auth file after checking the profile
+                name. Omit this when reusing an existing registration.
             **additional_options: Further key-value pairs stored verbatim in
                 the profile section
         """
         if self.has_profile(name):
             raise ProfileAlreadyExists(name)
+
+        auth_path = self.dirname / auth_file
+        if auth_path.resolve() == self.filename:
+            raise AudibleCliException("The config file cannot be an auth file.")
+        created = None
+        if create_auth_file is not None:
+            if auth_path.exists() or auth_path.is_symlink():
+                raise AudibleCliException(f"{auth_path.name} already exists.")
+            create_auth_file(auth_path)
+            created = auth_path.lstat()
 
         profile_data = {
             "auth_file": str(auth_file),
@@ -171,13 +189,28 @@ class ConfigFile:
         }
         self.data["profile"][name] = profile_data
 
+        previous_primary = self.app_config.get("primary_profile")
         if is_primary:
-            self.data["APP"]["primary_profile"] = name
+            self.app_config["primary_profile"] = name
+
+        try:
+            if write_config:
+                self.write_config()
+        except BaseException:
+            # A profile and the file created for it belong together. Never
+            # remove an existing file that other profiles may still use.
+            del self.data["profile"][name]
+            if is_primary:
+                if previous_primary is None:
+                    self.app_config.pop("primary_profile", None)
+                else:
+                    self.app_config["primary_profile"] = previous_primary
+            if (created is not None and auth_path.exists()
+                    and auth_path.lstat() == created):
+                auth_path.unlink(missing_ok=True)
+            raise
 
         logger.info("Profile %s added to config", name)
-
-        if write_config:
-            self.write_config()
 
     def delete_profile(self, name: str, write_config: bool = True) -> None:
         """Deletes a profile from config.
@@ -211,10 +244,26 @@ class ConfigFile:
         """
         f = pathlib.Path(filename or self.filename).resolve()
 
-        if not f.parent.is_dir():
-            f.parent.mkdir(parents=True)
-
-        toml.dump(self.data, f.open("w"))
+        text = toml.dumps(self.data)
+        replace = f.exists()
+        if f == self.filename:
+            replace = self._saved_text is not None
+        try:
+            with staged_file(f, replace=replace) as written:
+                written.write_text(text, encoding="utf-8")
+                # A browser login can take minutes. Keep any edits made in
+                # another terminal while the login was in progress.
+                if f == self.filename and replace and (
+                        f.read_text(encoding="utf-8") != self._saved_text):
+                    raise AudibleCliException(
+                        "The config changed. Run the command again."
+                    )
+        except OSError as error:
+            raise AudibleCliException(
+                f"Could not write {f.name}: {error}"
+            ) from error
+        if f == self.filename:
+            self._saved_text = text
 
         click_f = click.format_filename(f, shorten=True)
         logger.info("Config written to %s", click_f)
@@ -224,7 +273,7 @@ class Session:
     """Holds the settings for the current session."""
     def __init__(self) -> None:
         self._auths: dict[str, Authenticator] = {}
-        self._config: CONFIG_FILE | None = None
+        self._config: ConfigFile | None = None
         self._params: dict[str, Any] = {}
         self._app_dir: pathlib.Path = get_app_dir()
         self._plugin_dir: pathlib.Path = get_plugin_dir()

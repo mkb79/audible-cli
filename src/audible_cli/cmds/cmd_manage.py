@@ -6,7 +6,7 @@ import click
 from click import echo
 from tabulate import tabulate
 
-from .._dialog import DialogOption, ask, say
+from .._dialog import DialogOption, ask
 from ..constants import AVAILABLE_MARKETPLACES
 from ..decorators import pass_session
 from ..exceptions import AudibleCliException
@@ -61,7 +61,7 @@ def list_profiles(session):
     for profile in profiles:
         auth_file = config.get_profile_option(profile, "auth_file")
         country_code = config.get_profile_option(profile, "country_code")
-        is_primary = profile == session.config.primary_profile
+        is_primary = profile == config.app_config.get("primary_profile")
         data.append(
             ["*" if is_primary else "", profile, auth_file, country_code])
 
@@ -70,6 +70,30 @@ def list_profiles(session):
         colalign=("center", "left", "left", "center"))
 
     echo(table)
+
+
+def registration_options(command):
+    """Options shared by both commands that can create an auth file."""
+    command = click.option(
+        "--android", is_flag=True,
+        help="Register an Android profile by entering a short code in a browser."
+    )(command)
+    return click.option(
+        "--password", "-p",
+        help="Optional password for a new auth file. Pass an empty string "
+             "to leave the file unencrypted."
+    )(command)
+
+
+def auth_file_password(password: str | None) -> str | None:
+    # Only ask when creating a file. Adding a profile can reuse one.
+    if password is None:
+        password = ask(
+            "A password for the auth file, or nothing for none",
+            default="", show_default=False, hide_input=True,
+            confirmation_prompt=True
+        )
+    return password or None
 
 
 @manage_profiles.command("add")
@@ -98,38 +122,41 @@ def list_profiles(session):
     "--is-primary",
     is_flag=True,
 )
-@click.option(
-    "--android",
-    is_flag=True,
-    help="Create the auth file first with the Android device-code login "
-         "(confirm a short code at amazon.<domain>/code in a browser) when it "
-         "does not exist yet. Recommended over iPhone registrations, which have "
-         "been refused licenses since October 2026."
-)
+@registration_options
 @pass_session
-@click.pass_context
-def add_profile(ctx, session, profile, country_code, auth_file, is_primary, android):
-    """Adds a profile to config file."""
-    auth_path = session.config.dirname / auth_file
-    if not auth_path.exists():
-        if not android:
-            logger.error("Auth file doesn't exists")
-            raise click.Abort()
-        say()
+def add_profile(
+        session, profile, country_code, auth_file, is_primary, password, android
+):
+    """Add a profile, optionally creating a missing auth file with --android."""
+    config = session.config
+    auth_path = config.dirname / auth_file
+
+    def register(filename):
         build_auth_file(
-            filename=auth_path,
+            filename=filename,
             username=None,
             password=None,
             country_code=country_code,
-            file_password=None,
+            file_password=auth_file_password(password),
             android=True
         )
 
-    session.config.add_profile(
+    create = None
+    if auth_path.is_file():
+        if password is not None:
+            raise click.UsageError("--password is only for a new auth file.")
+    elif android:
+        create = register
+    else:
+        raise AudibleCliException(f"Auth file {auth_file} does not exist.")
+
+    config.add_profile(
         name=profile,
         auth_file=auth_file,
         country_code=country_code,
-        is_primary=is_primary)
+        is_primary=is_primary,
+        create_auth_file=create
+    )
 
 
 @manage_profiles.command("remove")
@@ -159,7 +186,7 @@ def remove_profile(session, profile):
 @pass_session
 def check_if_auth_file_not_exists(session, ctx, param, value):
     value = session.config.dirname / value
-    if pathlib.Path(value).exists():
+    if value.exists() or value.is_symlink():
         logger.error("The file already exists.")
         raise click.Abort()
     return value
@@ -174,25 +201,14 @@ def check_if_auth_file_not_exists(session, ctx, param, value):
     help="The auth file name (without dir) to be added.",
     cls=DialogOption,
 )
-@click.option(
-    "--password", "-p",
-    prompt="A password for the auth file, or nothing for none",
-    default="",
-    show_default=False,
-    hide_input=True,
-    confirmation_prompt=True,
-    help="The optional password for the auth file.",
-    cls=DialogOption,
-)
+@registration_options
 @click.option(
     "--audible-username", "-au",
-    help="The audible username to authenticate. Asked for unless "
-         "--external-login or --android says a browser will do it.",
+    help="Account username for terminal login.",
 )
 @click.option(
     "--audible-password", "-ap",
-    help="The password for the audible user. Asked for unless "
-         "--external-login or --android says a browser will do it.",
+    help="Account password for terminal login.",
 )
 @click.option(
     "--country-code", "-cc",
@@ -204,31 +220,29 @@ def check_if_auth_file_not_exists(session, ctx, param, value):
 @click.option(
     "--external-login",
     is_flag=True,
-    help="Authenticate using a web browser."
+    help="Register an iPhone profile using a web browser."
 )
 @click.option(
     "--with-username",
     is_flag=True,
-    help="Using a pre-amazon Audible account to login."
+    help="Sign in with a pre-Amazon Audible account."
 )
-@click.option(
-    "--android",
-    is_flag=True,
-    help="Register an Android device (the Audible for Android app profile) with "
-         "the device-code login: confirm a short code at amazon.<domain>/code "
-         "in a browser. iPhone registrations, which the other login methods "
-         "create, have been refused licenses since October 2026 and cannot "
-         "obtain Widevine licenses for spatial audio."
-)
-@pass_session
 def add_auth_file(
-        session, auth_file, password, audible_username,
+        auth_file, password, audible_username,
         audible_password, country_code, external_login, with_username, android
 ):
     """Register a new device and add an auth file to config dir."""
-    # `--external-login` and `--android` hand the login to a browser, which
-    # asks for itself. The two values below never reach it, so asking for
-    # them here would be asking for something to throw away.
+    if android and (external_login or with_username):
+        raise click.UsageError(
+            "--android cannot be combined with --external-login or --with-username."
+        )
+    if (android or external_login) and (
+            audible_username is not None or audible_password is not None):
+        raise click.UsageError(
+            "Browser logins do not accept --audible-username or --audible-password."
+        )
+
+    file_password = auth_file_password(password)
     if not external_login and not android:
         if audible_username is None:
             audible_username = ask("Please enter the audible username")
@@ -241,11 +255,11 @@ def add_auth_file(
             )
 
     build_auth_file(
-        filename=session.config.dirname / auth_file,
+        filename=auth_file,
         username=audible_username,
         password=audible_password,
         country_code=country_code,
-        file_password=password or None,
+        file_password=file_password,
         external_login=external_login,
         with_username=with_username,
         android=android
@@ -277,9 +291,14 @@ def check_if_auth_file_exists(session, ctx, param, value):
 def remove_auth_file(auth_file, password):
     """Deregister a device and remove auth file from config dir."""
     auth = read_auth_file(auth_file, password)
-    device_name = auth.device_info["device_name"]
-    auth.refresh_access_token()
-    auth.deregister_device()
+    device_name = (auth.device_info or {}).get("device_name") or auth_file.name
+    try:
+        auth.deregister_device()
+    except Exception as error:
+        # The library can include the whole server reply in the exception.
+        raise AudibleCliException(
+            f"Could not deregister the device. Kept {auth_file.name}."
+        ) from error
     logger.info("%s deregistered", device_name)
     auth_file.unlink()
     logger.info("%s removed from config dir", auth_file)
