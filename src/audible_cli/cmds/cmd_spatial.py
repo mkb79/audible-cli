@@ -186,37 +186,39 @@ async def archive_title(client, device, asin, output_dir, chunk_frames, raw_only
                 f"device reported {result['syncBad']} bad frames and {result['errors']} errors"
             )
 
-    plain = plain_file.read_bytes()
-    if len(plain) != frames * frame_size:
-        raise click.ClickException(f"plaintext is {len(plain)} bytes, expected {frames * frame_size}")
-    bad = sum(
-        1 for i in range(0, len(plain), frame_size) if plain[i:i + 2] != EAC3_SYNC
-    )
-    if bad:
-        raise click.ClickException(f"{bad} of {frames} frames lack the E-AC-3 syncword")
-    click.echo(
-        f"[{asin}] decrypted on device in {result['elapsedMs'] / 1000:.0f}s; "
-        f"{frames}/{frames} frames valid"
-    )
+        plain = plain_file.read_bytes()
+        if len(plain) != frames * frame_size:
+            raise click.ClickException(f"plaintext is {len(plain)} bytes, expected {frames * frame_size}")
+        bad = sum(
+            1 for i in range(0, len(plain), frame_size) if plain[i:i + 2] != EAC3_SYNC
+        )
+        if bad:
+            raise click.ClickException(f"{bad} of {frames} frames lack the E-AC-3 syncword")
+        click.echo(
+            f"[{asin}] decrypted on device in {result['elapsedMs'] / 1000:.0f}s; "
+            f"{frames}/{frames} frames valid"
+        )
 
-    if raw_only:
-        raw_target.write_bytes(plain)
-        output = raw_target
-    else:
-        target.write_bytes(remux_clear(data, plain, frame_size))
-        output = target
-    if keep_encrypted:
-        shutil.copy(encrypted, output_dir / f"{base}.encrypted.mp4")
-    (output_dir / f"{base}.spatial.json").write_text(json.dumps({
-        "asin": asin,
-        "title": title,
-        "codec": manifest.codec,
-        "duration_s": manifest.duration_s,
-        "frame_size": frame_size,
-        "frames": frames,
-        "kid": mp4.key_id,
-        "md5_ec3": hashlib.md5(plain).hexdigest(),
-        "output": output.name,
-        "chapters": chapters,
-    }, indent=2))
-    click.echo(f"[{asin}] wrote {output}")
+        if raw_only:
+            raw_target.write_bytes(plain)
+            output = raw_target
+        else:
+            target.write_bytes(remux_clear(data, plain, frame_size))
+            output = target
+        if keep_encrypted:
+            shutil.copy(encrypted, output_dir / f"{base}.encrypted.mp4")
+        (output_dir / f"{base}.spatial.json").write_text(json.dumps({
+            "asin": asin,
+            "title": title,
+            "codec": manifest.codec,
+            "duration_s": manifest.duration_s,
+            "frame_size": frame_size,
+            "frames": frames,
+            "kid": mp4.key_id,
+            "md5_ec3": hashlib.md5(plain).hexdigest(),
+            "output": output.name,
+            "chapters": chapters,
+        }, indent=2))
+        click.echo(f"[{asin}] wrote {output}")
+
+
