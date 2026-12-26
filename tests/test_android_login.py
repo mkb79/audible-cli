@@ -12,6 +12,7 @@ import pytest
 import rsa
 from audible import Authenticator
 from click.testing import CliRunner
+from helpers import library_item
 from pyasn1.codec.der.encoder import encode
 from pyasn1.type import univ
 
@@ -46,7 +47,7 @@ def keys():
     return base64.b64encode(encode(info)).decode(), key.save_pkcs1().decode()
 
 
-def registration(key, **extensions):
+def registration(key, *, name="android", **extensions):
     tokens = {
         "bearer": {
             "access_token": "Atna|example",
@@ -54,7 +55,7 @@ def registration(key, **extensions):
             "expires_in": "3600",
         },
         "mac_dms": {
-            "adp_token": "{enc:a}{key:b}{iv:c}{name:d}{serial:Mg==}",
+            "adp_token": "{enc:a}{key:b}{iv:c}{name:" + name + "}{serial:Mg==}",
             "device_private_key": key,
         },
         "website_cookies": [{"Name": "x", "Value": '"y"'}],
@@ -351,14 +352,12 @@ def test_two_profiles_sign_separate_library_requests(amazon, clock, keys, monkey
         mock.Mock(side_effect=ImportError),
     )
     iphone = registration(
-        keys[1], device_info={"device_name": "iPhone"}, customer_info={}
+        keys[1], name="iphone", device_info={"device_name": "iPhone"}, customer_info={}
     )
     amazon.side_effect = [
         httpx.Response(200, json=PAIR),
         registration(keys[0]),
         iphone,
-        httpx.Response(200, json={"items": []}),
-        httpx.Response(200, json={"items": []}),
     ]
     runner = CliRunner()
 
@@ -386,10 +385,29 @@ def test_two_profiles_sign_separate_library_requests(amazon, clock, keys, monkey
     assert Session().config.primary_profile == "android"
     assert Session().auth.device_private_key.startswith("-----BEGIN PRIVATE KEY-----")
     assert Session().get_auth_for_profile("iphone").device_private_key == keys[1]
-    for name in ("android", "iphone"):
-        assert json.loads(run("-P", name, "api", "library").stdout) == {"items": []}
-    assert amazon.call_count == 5
-    for call in amazon.call_args_list[-2:]:
-        request = call.args[0]
-        assert request.headers["x-adp-signature"]
+
+    items = [library_item(f"BOOK{i:02}") for i in range(13)]
+
+    def library_page(request):
         assert request.url.path.endswith("/library")
+        assert request.headers["x-adp-signature"]
+        page = int(request.url.params["page"])
+        size = int(request.url.params["num_results"])
+        assert size == 10
+        return httpx.Response(
+            200,
+            headers={"total-count": str(len(items))},
+            json={"items": items[(page - 1) * size : page * size]},
+        )
+
+    transport = mock.AsyncMock(side_effect=library_page)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+    for name in ("android", "iphone"):
+        transport.reset_mock()
+        result = run("-P", name, "library", "list", "--page-size", "10")
+        assert result.stdout.splitlines() == [
+            f"{item['asin']}: {item['title']}" for item in items
+        ]
+        assert transport.await_count == 2
+        for call in transport.await_args_list:
+            assert "{name:" + name + "}" in call.args[0].headers["x-adp-token"]
