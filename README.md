@@ -150,30 +150,43 @@ There are also builds on a 24.04 base ([x86_64](https://github.com/mkb79/audible
 
 ---
 
-### Logging in as an Android device (recommended)
+### Choosing a login
 
-The classic logins register your account's device with the **iPhone** app
-profile. Since October 2026 Audible refuses license requests from
-iPhone-registered devices across whole libraries (`CustomerThrottled`), and
-Widevine licenses for spatial audio are only issued to Android registrations.
-Register an Android device instead with the device-code login:
+For a new installation, run `audible quickstart`. When you create an auth file,
+the wizard offers Android device-code login by default. Choose **no** to use
+an iPhone profile with a browser or terminal login. These are account
+registrations. Neither login needs a connected phone.
 
-```shell
-audible manage auth-file add --auth-file android.json --country-code us --android
-```
-
-The command prints a short code; open `https://www.amazon.<domain>/code` in a
-browser signed in to your Audible account and enter it. No password is typed
-into the terminal. The resulting auth file is used like any other
-(`audible manage profile add ...`).
-
-To log in and add the profile in one command:
+If you already have a config file, you can add an Android profile in one step.
 
 ```shell
-audible manage profile add --profile me --country-code us --auth-file android.json --android --is-primary
+audible manage profile add -P android -cc us -f android.json --android
 ```
 
-`audible quickstart` offers the same login as its first question.
+Open the Amazon URL printed by the CLI for your marketplace and enter the
+short code there. If the file already exists, the command reuses it without
+signing in again. To create only the auth file, use
+`audible manage auth-file add -cc us -f android.json --android`.
+
+For an iPhone profile, sign in with your browser, then attach the new file
+to a profile.
+
+```shell
+audible manage auth-file add -cc us -f iphone.json --external-login
+audible manage profile add -P iphone -cc us -f iphone.json
+```
+
+If prompted for the final browser address, paste the **full redirect URL**
+into the CLI, even if the page reports an error. Keep the URL private.
+
+Both commands that create auth files ask for an optional local encryption
+password. You can leave it blank, or pass `--password ''` in a script to
+explicitly create an unencrypted file. Keep auth files private. They contain
+credentials that grant access to your account.
+
+Use `--is-primary` when adding a profile to make it the default. To check
+a specific profile, run `audible -P android library list` or
+`audible -P iphone library list`.
 
 ---
 
@@ -353,7 +366,7 @@ from Audible on a daily schedule using this action.
 - **activation-bytes** → Manage DRM activation keys  
 - **api** → Call raw Audible API endpoints  
 - **download** → Download audiobooks  
-- **spatial** → Archive spatial audio (Dolby Atmos) titles by decrypting on a Widevine L1 Android phone over adb  
+- **spatial** → Experimental, requires a separate Android helper
 - **library** → List, export your library  
 - **wishlist** → Manage wishlist (list, add, remove, export)  
 - **manage** → Profiles, configs, auth-files  
@@ -368,6 +381,10 @@ audible <command> -h
 ---
 
 ## 🎧 Spatial audio (Dolby Atmos) via a Widevine L1 phone
+
+> [!NOTE]
+> The generated helper JAR is no longer tracked in Git. A fresh checkout
+> does not include it, so the spatial command is unavailable there.
 
 Audible delivers spatial titles as DASH streams protected with Widevine. The
 content key only ever exists inside a Widevine L1 trusted execution environment,
