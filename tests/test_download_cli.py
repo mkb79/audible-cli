@@ -1,4 +1,4 @@
-"""The download command must not report success after a failed job.
+"""The download command must not report success after a failed or skipped job.
 
 Covers the wiring for #256: `drain_queue()` collecting failures is only half
 of it, the command also has to raise on them. Without this test, deleting the

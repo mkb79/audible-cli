@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import pathlib
 
 import click
@@ -18,12 +19,21 @@ from ..models import Library
 from ..utils import export_to_csv
 
 
+logger = logging.getLogger("audible_cli.cmds.cmd_library")
+
+spatial_option = click.option(
+    "--spatial",
+    is_flag=True,
+    help="Only include titles Audible marks as spatial audio in library metadata."
+)
+
+
 @click.group("library")
 def cli():
     """Interact with library."""
 
 
-async def _get_library(session, client, resolve_podcasts):
+async def _get_library(session, client, resolve_podcasts, spatial=False):
     bunch_size = session.params.get("bunch_size")
     start_date = session.params.get("start_date")
     end_date = session.params.get("end_date")
@@ -47,6 +57,15 @@ async def _get_library(session, client, resolve_podcasts):
     if resolve_podcasts:
         await library.resolve_podcasts(start_date=start_date, end_date=end_date)
 
+    if spatial:
+        # An episode can carry the label even when its parent does not.
+        total = len(library)
+        library.data[:] = [item for item in library if item.has_spatial_audio()]
+        logger.info(
+            "Audible marks %d of %d library entries as spatial audio.",
+            len(library), total
+        )
+
     return library
 
 
@@ -67,6 +86,7 @@ async def _get_library(session, client, resolve_podcasts):
     help="Output format"
 )
 @bunch_size_option
+@spatial_option
 @click.option(
     "--resolve-podcasts",
     is_flag=True,
@@ -118,8 +138,9 @@ async def export_library(session, client, **params):
         suffix = "." + output_format
         output_filename = output_filename.with_suffix(suffix)
 
-    resolve_podcasts = params.get("resolve_podcasts")
-    library = await _get_library(session, client, resolve_podcasts)
+    library = await _get_library(
+        session, client, params["resolve_podcasts"], params["spatial"]
+    )
 
     keys_with_raw_values = (
         "asin", "title", "subtitle", "extended_product_description", "runtime_length_min", "is_finished",
@@ -155,6 +176,7 @@ async def export_library(session, client, **params):
 @cli.command("list")
 @timeout_option
 @bunch_size_option
+@spatial_option
 @click.option(
     "--resolve-podcasts",
     is_flag=True,
@@ -164,7 +186,7 @@ async def export_library(session, client, **params):
 @end_date_option
 @pass_session
 @pass_client
-async def list_library(session, client, resolve_podcasts):
+async def list_library(session, client, resolve_podcasts, spatial):
     """List titles in library."""
 
     @wrap_async
@@ -186,7 +208,7 @@ async def list_library(session, client, resolve_podcasts):
         fields.append(item.title)
         return ": ".join(fields)
 
-    library = await _get_library(session, client, resolve_podcasts)
+    library = await _get_library(session, client, resolve_podcasts, spatial)
 
     books = await asyncio.gather(
         *[_prepare_item(i) for i in library]

@@ -23,12 +23,15 @@ def tabulate_summary(d: dict) -> str:
         ["auth_file", d.get("auth_file")],
         ["country_code", d.get("country_code")]
     ]
-    if "use_existing_auth_file" not in d:
-        data.append(
-            ["auth_file_password",
-             "***" if "auth_file_password" in d else "-"])
-        data.append(["audible_username", d.get("audible_username")])
-        data.append(["audible_password", "***"])
+    if not d.get("use_existing_auth_file"):
+        encrypted = "yes" if d.get("auth_file_password") else "no"
+        data.append(["encrypt_auth_file", encrypted])
+        if d["android"]:
+            data.append(["login", "Android device code"])
+        elif d["external_login"]:
+            data.append(["login", "iPhone browser login"])
+        else:
+            data.append(["audible_username", d["audible_username"]])
 
     return tabulate(data, head, tablefmt="pretty", colalign=("left", "left"))
 
@@ -40,22 +43,17 @@ def ask_user(config: ConfigFile):
     say(welcome_message, bold=True)
     say(len(welcome_message) * "=", bold=True)
 
-    intro = """Quickstart will guide you through the process of build a basic
-config, create a first profile and assign an auth file to the profile now.
+    intro = """Quickstart creates your configuration and primary profile.
+The CLI uses this profile unless you select another one with -P.
 
-The profile created by quickstart will set as primary. It will be used, if no
-other profile is chosen.
-
-An auth file can be shared between multiple profiles. Simply enter the name of
-an existing auth file when asked about it. Auth files have to be stored in the
-config dir. If the auth file doesn't exists, it will be created. In this case,
-an authentication to the audible server is necessary to register a new device.
+Enter the name of an existing auth file to reuse it, or choose a new name
+to sign in and register a device.
 """
     say()
     say(intro)
 
     path = config.dirname.absolute()
-    say("Selected dir to proceed with:", bold=True)
+    say("Configuration directory", bold=True)
     say(path)
 
     say()
@@ -114,18 +112,28 @@ an authentication to the audible server is necessary to register a new device.
             confirmation_prompt=True, hide_input=True)
 
     say()
-    d["external_login"] = confirm(
-        "Do you want to login with external browser?",
-        default=False)
+    d["android"] = confirm(
+        "Register an Android profile using a short code in your browser?\n"
+        "Choose no for an iPhone profile or a pre-Amazon Audible account.",
+        default=True)
+
+    d["external_login"] = False
+    d["with_username"] = False
     d["audible_username"] = None
     d["audible_password"] = None
 
-    say()
-    d["with_username"] = confirm(
-        "Do you want to login with a pre-amazon Audible account?",
-        default=False)
+    if not d["android"]:
+        say()
+        d["external_login"] = confirm(
+            "Do you want to login with external browser?",
+            default=False)
 
-    if not d["external_login"]:
+        say()
+        d["with_username"] = confirm(
+            "Do you want to login with a pre-amazon Audible account?",
+            default=False)
+
+    if not d["external_login"] and not d["android"]:
         d["audible_username"] = ask("Please enter your amazon username")
         d["audible_password"] = ask(
             "Please enter your amazon password",
@@ -138,7 +146,7 @@ an authentication to the audible server is necessary to register a new device.
 @click.command("quickstart")
 @pass_session
 def cli(session):
-    """Quick setup audible."""
+    """Create a config file and a primary profile."""
     config_file: pathlib.Path = session.app_dir / CONFIG_FILE
     config = ConfigFile(config_file, file_exists=False)
     if config_file.is_file():
@@ -153,15 +161,16 @@ def cli(session):
     say(tabulate_summary(d))
     confirm("Do you want to continue?", abort=True)
 
-    if "use_existing_auth_file" not in d:
+    def register(filename):
         build_auth_file(
-            filename=session.app_dir / d.get("auth_file"),
+            filename=filename,
             username=d.get("audible_username"),
             password=d.get("audible_password"),
             country_code=d.get("country_code"),
             file_password=d.get("auth_file_password"),
             external_login=d.get("external_login"),
-            with_username=d.get("with_username")
+            with_username=d.get("with_username"),
+            android=d.get("android", False)
         )
 
     config.add_profile(
@@ -169,4 +178,5 @@ def cli(session):
         auth_file=d.get("auth_file"),
         country_code=d.get("country_code"),
         is_primary=True,
+        create_auth_file=None if d.get("use_existing_auth_file") else register,
     )

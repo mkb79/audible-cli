@@ -741,3 +741,213 @@ def test_fields_that_are_there_but_empty_are_no_auth_file(tmp_path):
 
     assert isinstance(result.exception, AudibleCliException)
     assert "is not an auth file" in str(result.exception)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_config_write_keeps_the_previous_profile_and_its_file(
+    tmp_path, existing
+):
+    config = profile_config(tmp_path, "one")
+    before = config.read_bytes()
+    path = tmp_path / "new.json"
+    if existing:
+        path.write_text("existing file")
+
+    session = Session()
+    session._app_dir = tmp_path
+    with (
+        mock.patch(
+            "audible_cli.utils.android_login",
+            return_value=Authenticator.from_dict(FAKE_AUTH.copy()),
+        ) as login,
+        mock.patch("os.replace", side_effect=OSError("no room")),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "profile",
+                "add",
+                "-P",
+                "new",
+                "-cc",
+                "de",
+                "-f",
+                path.name,
+                "--android",
+                "--is-primary",
+            ],
+            input="\n\n",
+            obj=session,
+        )
+
+    assert isinstance(result.exception, AudibleCliException)
+    assert "no room" in str(result.exception)
+    assert config.read_bytes() == before
+    assert not session.config.has_profile("new")
+    assert session.config.primary_profile == "one"
+    if existing:
+        login.assert_not_called()
+        assert path.read_text() == "existing file"
+    else:
+        login.assert_called_once()
+        assert not path.exists()
+    assert not list(tmp_path.glob("*.new"))
+
+
+def test_an_edit_during_browser_login_is_not_lost(tmp_path):
+    config = profile_config(tmp_path, "one")
+    edited = config.read_text() + "\n[profile.two]\ncountry_code = 'us'\n"
+
+    def login(**kwargs):
+        config.write_text(edited)
+        return Authenticator.from_dict(FAKE_AUTH.copy())
+
+    with mock.patch("audible_cli.utils.android_login", side_effect=login):
+        result = manage(
+            tmp_path,
+            "profile",
+            "add",
+            "--android",
+            "-P",
+            "new",
+            "-cc",
+            "de",
+            "-f",
+            "new.json",
+            "-p",
+            "",
+        )
+    assert isinstance(result.exception, AudibleCliException)
+    assert "config changed" in str(result.exception)
+    assert config.read_text() == edited
+    assert list(tmp_path.iterdir()) == [config]
+
+
+def test_a_file_created_during_browser_login_is_never_overwritten(tmp_path):
+    config = profile_config(tmp_path, "one")
+    target = tmp_path / "new.json"
+
+    def login(**kwargs):
+        target.write_text("another registration")
+        return Authenticator.from_dict(FAKE_AUTH.copy())
+
+    with mock.patch("audible_cli.utils.android_login", side_effect=login):
+        result = manage(
+            tmp_path,
+            "profile",
+            "add",
+            "--android",
+            "-P",
+            "new",
+            "-cc",
+            "de",
+            "-f",
+            "new.json",
+            "-p",
+            "",
+        )
+
+    assert isinstance(result.exception, AudibleCliException)
+    assert "already exists" in str(result.exception)
+    assert target.read_text() == "another registration"
+    assert "profile.new" not in config.read_text()
+    assert not list(tmp_path.glob("*.new"))
+
+
+def test_failed_login_write_cannot_leave_partial_credentials(tmp_path):
+    config = profile_config(tmp_path, "one")
+
+    def partial_write(filename, **kwargs):
+        filename.write_text("half an auth file")
+        raise OSError("no room")
+
+    with (
+        mock.patch(
+            "audible_cli.utils.android_login",
+            return_value=Authenticator.from_dict(FAKE_AUTH.copy()),
+        ),
+        mock.patch.object(Authenticator, "to_file", side_effect=partial_write),
+    ):
+        result = manage(
+            tmp_path,
+            "auth-file",
+            "add",
+            "-cc",
+            "de",
+            "-f",
+            "new.json",
+            "-p",
+            "",
+            "--android",
+        )
+    assert isinstance(result.exception, AudibleCliException)
+    assert "no room" in str(result.exception)
+    assert list(tmp_path.iterdir()) == [config]
+    assert "Successfully registered" not in result.stderr
+
+
+def test_a_broken_symlink_does_not_send_credentials_elsewhere(tmp_path):
+    profile_config(tmp_path, "one")
+    target = tmp_path / "elsewhere"
+    (tmp_path / "name.json").symlink_to(target)
+    with mock.patch("audible_cli.utils.android_login") as login:
+        result = manage(
+            tmp_path,
+            "auth-file",
+            "add",
+            "-cc",
+            "de",
+            "-f",
+            "name.json",
+            "-p",
+            "",
+            "--android",
+        )
+    assert result.exit_code != 0
+    login.assert_not_called()
+    assert not target.exists()
+
+
+def test_browser_login_without_a_redirect_code_fails_cleanly(tmp_path):
+    profile_config(tmp_path, "one")
+    with mock.patch(
+        "audible_cli.utils.prompt_external_callback",
+        return_value="https://example.invalid/login?incomplete=1",
+    ):
+        result = manage(
+            tmp_path,
+            "auth-file",
+            "add",
+            "-cc",
+            "de",
+            "-f",
+            "new.json",
+            "-p",
+            "",
+            "--external-login",
+        )
+    assert isinstance(result.exception, AudibleCliException)
+    assert "final URL" in str(result.exception)
+    assert not (tmp_path / "new.json").exists()
+    assert not list(tmp_path.glob("*.new"))
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_deregistering_a_device_without_a_name_keeps_the_file_on_failure(
+    tmp_path, fails
+):
+    path = auth_file(tmp_path)
+    path.write_text(json.dumps({**FAKE_AUTH, "device_info": None}))
+    error = Exception("private response") if fails else None
+    with mock.patch.object(
+        Authenticator, "deregister_device", side_effect=error
+    ) as remove:
+        result = manage(tmp_path, "auth-file", "remove", "-f", path.name, "-p", "")
+    remove.assert_called_once_with()
+    assert path.exists() == fails
+    if fails:
+        assert isinstance(result.exception, AudibleCliException)
+        assert "private response" not in str(result.exception)
+        assert "Kept one.json" in str(result.exception)
+    else:
+        assert result.exit_code == 0, result.output

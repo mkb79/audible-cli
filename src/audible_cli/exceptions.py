@@ -1,8 +1,6 @@
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .utils import parse_api_datetime
-
 
 class AudibleCliException(Exception):
     """Base class for all errors."""
@@ -39,10 +37,10 @@ class DirectoryDoesNotExists(AudibleCliException):
 
 
 class ProfileAlreadyExists(AudibleCliException):
-    """Raised if an item is not found."""
+    """A profile already uses the requested name."""
 
     def __init__(self, name):
-        message = f"Profile {name} already exist"
+        message = f"Profile {name} already exists"
         super().__init__(message)
 
 
@@ -78,6 +76,9 @@ class ItemNotPublished(AudibleCliException):
     """Raised if a voucher reached his refresh date."""
 
     def __init__(self, asin: str, pub_date):
+        # Avoid a circular import when the login helpers raise CLI errors.
+        from .utils import parse_api_datetime  # noqa: PLC0415
+
         # Never fail while building an error message. Without a usable
         # publication date there is no countdown to report, but the item is
         # still worth naming.
